@@ -1184,7 +1184,7 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
                 }
             ]
         });
-        const latestAuction = pastAuctions.length > 0 ? pastAuctions[0] : null;
+        const currentMemberId = (userPayload && userPayload.id) ? userPayload.id : bodySubscriberId;
 
         // 2. Fetch all active enrollments for this group (with subscriber details for wheel)
         const allEnrollments = await Enrollment.findAll({
@@ -1200,7 +1200,6 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
         const membersCount = allEnrollments.length;
 
         // 3. User's enrolled member numbers in this group (e.g. ["#08", "#07"])
-        const currentMemberId = (userPayload && userPayload.id) ? userPayload.id : bodySubscriberId;
         const myTicketIds = currentMemberId
             ? new Set((await memberTicketsInGroup(group_id, currentMemberId)).map((e) => e.id))
             : new Set();
@@ -1210,6 +1209,16 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
             .map(e => e.group_position_number)
             .filter(n => n !== null && n !== undefined)
             .map(n => `#${String(n).padStart(2, '0')}`);
+
+        // Handle multiple winners for the latest auction (prefer logged-in member's won auction)
+        const latestAuctionNumber = pastAuctions.length > 0 ? pastAuctions[0].auction_number : null;
+        const latestAuctions = pastAuctions.filter(a => a.auction_number === latestAuctionNumber);
+        const myWonAuctionIdsForBid = await auctionIdsWonBy(userEnrollments);
+        const selfLatestAuction = latestAuctions.find(a =>
+            myWonAuctionIdsForBid.has(a.id) ||
+            (a.bidder_id != null && Number(a.bidder_id) === Number(currentMemberId))
+        );
+        const latestAuction = selfLatestAuction || latestAuctions[0] || null;
 
         // 4. Current month / installment fraction (e.g. "10/15")
         const totalAuctionsCount = pastAuctions.length;
@@ -1249,6 +1258,13 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
             ? `#${String(winnerTicketNo).padStart(2, '0')}`
             : null;
 
+        // Display name for winner: show current user's name if self won, or joined names if multiple winners
+        let latestWinnerDisplayName = latestAuction && latestAuction.bidder ? (latestAuction.bidder.name || 'N/A') : 'N/A';
+        if (!selfLatestAuction && latestAuctions.length > 1) {
+            const allNames = latestAuctions.map(a => a.bidder ? (a.bidder.name || 'N/A') : 'N/A').filter(Boolean);
+            latestWinnerDisplayName = allNames.length > 0 ? allNames.join(', ') : latestWinnerDisplayName;
+        }
+
         // 6. Wheel members list
         const wheelMembers = allEnrollments.map(e => ({
             member_id: e.subscriber ? e.subscriber.id : null,
@@ -1257,6 +1273,27 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
             position: e.group_position_number,
             is_self: currentMemberId ? (e.subscriber_id == currentMemberId) : false
         }));
+
+        // Deduplicate past_auctions by auction_number, preferring the logged-in member's won auction
+        const pastAuctionsByNum = new Map();
+        for (const a of pastAuctions) {
+            if (!pastAuctionsByNum.has(a.auction_number)) pastAuctionsByNum.set(a.auction_number, []);
+            pastAuctionsByNum.get(a.auction_number).push(a);
+        }
+        const pastAuctionsList = Array.from(pastAuctionsByNum.entries()).map(([num, aList]) => {
+            const selfA = aList.find(a => myWonAuctionIdsForBid.has(a.id) || (a.bidder_id != null && Number(a.bidder_id) === Number(currentMemberId)));
+            const primaryA = selfA || aList[0];
+            let wName = primaryA.bidder ? primaryA.bidder.name : 'Unknown';
+            if (!selfA && aList.length > 1) {
+                wName = aList.map(a => a.bidder ? a.bidder.name : 'Unknown').join(', ');
+            }
+            return {
+                auction_number: primaryA.auction_number,
+                auction_date: primaryA.auction_date,
+                bid_amount: parseFloat(primaryA.bid_amount) || 0,
+                winner_name: wName
+            };
+        });
 
         const responseData = {
             // is_winner_status: isWinnerStatus,
@@ -1276,18 +1313,13 @@ const getBidDetailsService = async (res, group_id, userPayload, bodySubscriberId
             },
             wheel_members: wheelMembers,
             winner_details: (latestAuction && latestAuction.bidder) ? {
-                winner_name: latestAuction.bidder.name || 'N/A',
+                winner_name: latestWinnerDisplayName,
                 winner_member_id: latestAuction.bidder.member_id || `#${latestAuction.bidder.id}`,
                 winner_ticket_number: winnerTicketFormatted,
                 winner_number: isWinnerStatus ? winnerNumberFormatted : null,
                 is_self_winner: isWinnerStatus
             } : null,
-            past_auctions: pastAuctions.map(a => ({
-                auction_number: a.auction_number,
-                auction_date: a.auction_date,
-                bid_amount: parseFloat(a.bid_amount) || 0,
-                winner_name: a.bidder ? a.bidder.name : 'Unknown'
-            }))
+            past_auctions: pastAuctionsList
         };
 
         return successResponse(res, statusCodes.OK, 'Bid details retrieved successfully', responseData);
@@ -1778,7 +1810,17 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
 
         for (let m = 1; m <= totalMonthsCount; m++) {
             const isCompanyMonth = companySeats.includes(m);
-            const auction = auctions.find((a) => a.auction_number === m);
+            const monthAuctions = auctions.filter((a) => a.auction_number === m);
+            // If this month has multiple auction winners, prefer the one won by the logged-in member/ticket
+            const selfAuction = monthAuctions.find((a) =>
+                myWonAuctionIds.has(a.id) ||
+                (a.bidder_id != null && Number(a.bidder_id) === Number(subscriber_id)) ||
+                (userEnrollments.some(e =>
+                    (a.ticket_number != null && Number(e.group_position_number) === Number(a.ticket_number)) ||
+                    (a.ticket_number == null && (Number(e.subscriber_id) === Number(a.bidder_id) || (e.joint_holders || []).some(j => Number(j.member_id) === Number(a.bidder_id))))
+                ))
+            );
+            const auction = selfAuction || monthAuctions[0] || null;
 
             // Month Date & Name: Derive sequentially from installment schedule
             let scheduledDateStr = null;
@@ -1849,7 +1891,16 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                 isWinnerStatus = myWonAuctionIds.has(auction.id) || (winningHolders.length > 0 && winningHolders.some(h => Number(h.member_id) === Number(subscriber_id)));
 
                 let winnerDisplayName = auction.bidder ? (auction.bidder.name || 'N/A') : 'N/A';
-                if (isJointWinner && winningHolders.length > 0) {
+                if (selfAuction) {
+                    if (isJointWinner && winningHolders.length > 0) {
+                        winnerDisplayName = winningHolders.map(h => `${h.name} (${h.sharePercent}%)`).join(', ');
+                    } else {
+                        winnerDisplayName = selfAuction.bidder ? (selfAuction.bidder.name || 'N/A') : 'N/A';
+                    }
+                } else if (monthAuctions.length > 1) {
+                    const allNames = monthAuctions.map(a => a.bidder ? (a.bidder.name || 'N/A') : 'N/A').filter(Boolean);
+                    winnerDisplayName = allNames.length > 0 ? allNames.join(', ') : (auction.bidder ? (auction.bidder.name || 'N/A') : 'N/A');
+                } else if (isJointWinner && winningHolders.length > 0) {
                     winnerDisplayName = winningHolders.map(h => `${h.name} (${h.sharePercent}%)`).join(', ');
                 }
 

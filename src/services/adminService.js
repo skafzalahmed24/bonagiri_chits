@@ -2428,11 +2428,39 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
     });
 
     const { penaltyOwed } = require('./installmentBalanceHelper');
+    const businessDateObj = await SystemSettingsService.getBusinessDate();
+    const today = new Date(businessDateObj);
+    today.setHours(0, 0, 0, 0);
+
     const rows = installments.map(inst => {
       const paidSoFar = inst.payments ? inst.payments.reduce((sum, p) => sum + parseFloat(p.received_amount || 0), 0) : 0;
       const dueAmount = Math.max(0, parseFloat(inst.payable_amount || 0) - paidSoFar);
       // Additive (P1a, 2026-10-21): penalty already paid on verified receipts, and what is still owed.
       const penaltyPaid = inst.payments ? inst.payments.reduce((sum, p) => sum + (parseFloat(p.penalty_paid) || 0), 0) : 0;
+      const penOwedVal = penaltyOwed(inst.penalty_amount, penaltyPaid);
+      let overdueDays = inst.over_due_days_count || 0;
+      if (overdueDays <= 0 && inst.due_date) {
+        const dDate = new Date(inst.due_date);
+        dDate.setHours(0, 0, 0, 0);
+        if (dDate < today) {
+          overdueDays = Math.max(0, Math.floor((today.getTime() - dDate.getTime()) / (1000 * 60 * 60 * 24)));
+        }
+      }
+      let dailyPenalty = 0;
+      let penaltyBreakdownText = null;
+      if (penOwedVal > 0) {
+        if (overdueDays > 1) {
+          dailyPenalty = parseFloat((penOwedVal / overdueDays).toFixed(2));
+          penaltyBreakdownText = `₹${dailyPenalty} per day × ${overdueDays} days = ₹${penOwedVal.toFixed(2)} total penalty`;
+        } else if (overdueDays === 1) {
+          dailyPenalty = parseFloat(penOwedVal.toFixed(2));
+          penaltyBreakdownText = `₹${dailyPenalty} per day × 1 day = ₹${penOwedVal.toFixed(2)} total penalty`;
+        } else {
+          dailyPenalty = parseFloat(penOwedVal.toFixed(2));
+          penaltyBreakdownText = `₹${penOwedVal.toFixed(2)}`;
+        }
+      }
+
       return {
         id: inst.id,
         enrollment_id: inst.enrollment_id,
@@ -2447,7 +2475,10 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
         due_amount: dueAmount.toFixed(2),
         payment_date: inst.payments && inst.payments.length > 0 ? inst.payments[inst.payments.length - 1].payment_date : null,
         penalty_paid: penaltyPaid.toFixed(2),
-        penalty_owed: penaltyOwed(inst.penalty_amount, penaltyPaid).toFixed(2)
+        penalty_owed: penOwedVal.toFixed(2),
+        over_due_days_count: overdueDays,
+        daily_penalty: dailyPenalty,
+        penalty_text: penaltyBreakdownText
       };
     });
 
@@ -7359,29 +7390,55 @@ const getDashboardSummaryService = async (res, companyId) => {
     const nextWeek = new Date(today);
     nextWeek.setDate(today.getDate() + 7);
 
-    // 1. collection_today & collection_month
-    // NOTE: Falling back to createdAt because payment_date migration has not shipped yet.
-    const collectionToday = await CustomerPayment.sum('received_amount', {
+    // 1. collection_today & collection_month (matching DailyCollectionDetailsView / getAllReceiptsService: includes received + penalty)
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const firstDayOfMonthStr = todayStr.slice(0, 7) + '-01';
+
+    const todaySummary = await CustomerPayment.findAll({
       where: {
         payment_status: 1,
-        createdAt: { [Op.gte]: today }
+        [Op.or]: [
+          { payment_date: todayStr },
+          { payment_date: null, createdAt: { [Op.gte]: today } }
+        ]
       },
+      attributes: [
+        [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('received_amount')), 0), 'sum_received'],
+        [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('penalty_paid')), 0), 'sum_penalty'],
+      ],
       include: [{
         model: ChitsInstallment, as: 'installment', required: true, attributes: [],
         include: [{ model: Enrollment, as: 'enrollment', where: { company_id: companyId }, required: true, attributes: [] }]
-      }]
+      }],
+      raw: true
     });
 
-    const collectionMonth = await CustomerPayment.sum('received_amount', {
+    const collectionToday = todaySummary && todaySummary[0]
+      ? parseFloat(todaySummary[0].sum_received || 0) + parseFloat(todaySummary[0].sum_penalty || 0)
+      : 0;
+
+    const monthSummary = await CustomerPayment.findAll({
       where: {
         payment_status: 1,
-        createdAt: { [Op.gte]: firstDayOfMonth }
+        [Op.or]: [
+          { payment_date: { [Op.gte]: firstDayOfMonthStr } },
+          { payment_date: null, createdAt: { [Op.gte]: firstDayOfMonth } }
+        ]
       },
+      attributes: [
+        [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('received_amount')), 0), 'sum_received'],
+        [sequelize.fn('COALESCE', sequelize.fn('SUM', sequelize.col('penalty_paid')), 0), 'sum_penalty'],
+      ],
       include: [{
         model: ChitsInstallment, as: 'installment', required: true, attributes: [],
         include: [{ model: Enrollment, as: 'enrollment', where: { company_id: companyId }, required: true, attributes: [] }]
-      }]
+      }],
+      raw: true
     });
+
+    const collectionMonth = monthSummary && monthSummary[0]
+      ? parseFloat(monthSummary[0].sum_received || 0) + parseFloat(monthSummary[0].sum_penalty || 0)
+      : 0;
 
     // 2. outstanding_dues & defaulters_count
     // Outstanding = unpaid instalments that are DUE by today (India date), the same basis as the Outstanding Dues & Defaulters page.

@@ -155,7 +155,7 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
 
   const installments = await ChitsInstallment.findAll({
     where: { enrollment_id: { [Op.in]: jointOnly.map((e) => e.id) }, payable_amount: { [Op.gt]: 0 }, due_date: { [Op.lte]: asOn } },
-    attributes: ['id', 'enrollment_id', 'payable_amount', 'penalty_amount'],
+    attributes: ['id', 'enrollment_id', 'payable_amount', 'penalty_amount', 'over_due_days_count', 'due_date'],
   });
   const payments = installments.length
     ? await CustomerPayment.findAll({
@@ -207,15 +207,40 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
     // `label` is the holder's letter on the ticket (A = main holder), kept even when a paid holder is left out later.
     // penalty_amount / chit_amount / paid_amount / instalments_* are additive (sheet rows 27, 34, 37): the holder's own
     // penalty still owed, instalments due by `asOn`, what they paid, and how many of those instalments are paid or pending.
-    out[e.id] = holders.map((h, i) => ({
-      label: String.fromCharCode(65 + i), member_id: h.member_id, name: h.name, share_percent: h.share, due_amount: round2(h.due),
-      penalty_amount: round2(h.penalty),
-      chit_amount: round2(h.chit),
-      paid_amount: round2(Math.max(0, h.chit - h.due)),
-      installments_due: h.due_count,
-      installments_paid: h.paid_count,
-      installments_pending: h.due_count - h.paid_count,
-    }));
+    out[e.id] = holders.map((h, i) => {
+      let hOverdueDays = 0;
+      installments.filter((inst) => inst.enrollment_id === e.id && (parseFloat(inst.penalty_amount) || 0) > 0).forEach((inst) => {
+        const instDays = inst.over_due_days_count || (new Date(inst.due_date) < new Date(asOn) ? Math.max(0, Math.floor((new Date(asOn).getTime() - new Date(inst.due_date).getTime()) / 86400000)) : 0);
+        if (instDays > hOverdueDays) hOverdueDays = instDays;
+      });
+      const hPen = round2(h.penalty);
+      let hDaily = 0;
+      let hPenaltyText = null;
+      if (hPen > 0) {
+        if (hOverdueDays > 1) {
+          hDaily = round2(hPen / hOverdueDays);
+          hPenaltyText = `₹${hDaily} per day × ${hOverdueDays} days = ₹${hPen} total penalty`;
+        } else if (hOverdueDays === 1) {
+          hDaily = hPen;
+          hPenaltyText = `₹${hDaily} per day × 1 day = ₹${hPen} total penalty`;
+        } else {
+          hDaily = hPen;
+          hPenaltyText = `₹${hPen}`;
+        }
+      }
+      return {
+        label: String.fromCharCode(65 + i), member_id: h.member_id, name: h.name, share_percent: h.share, due_amount: round2(h.due),
+        penalty_amount: hPen,
+        over_due_days_count: hOverdueDays,
+        daily_penalty: hDaily,
+        penalty_text: hPenaltyText,
+        chit_amount: round2(h.chit),
+        paid_amount: round2(Math.max(0, h.chit - h.due)),
+        installments_due: h.due_count,
+        installments_paid: h.paid_count,
+        installments_pending: h.due_count - h.paid_count,
+      };
+    });
   });
   return out;
 };
