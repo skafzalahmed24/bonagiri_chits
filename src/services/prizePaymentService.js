@@ -42,7 +42,7 @@ const groupStatusWhere = (group_status) => {
 };
 
 async function loadTicket({ companyId, enrollmentId, groupId, ticketNumber, transaction }) {
-  let where = { company_id: companyId };
+  let where = { company_id: companyId, delete_status: 0 };
   if (enrollmentId) {
     where.id = enrollmentId;
   } else {
@@ -133,7 +133,7 @@ async function advancePosition(enrollment, group, { transaction, excludePaymentI
 async function recalcPrizeTotals(auctionId, transaction) {
   const auction = await Auction.findByPk(auctionId, { transaction, lock: transaction ? transaction.LOCK.UPDATE : undefined });
   if (!auction) return null;
-  const en = await Enrollment.findOne({ where: { company_id: auction.company_id, group_id: auction.group_id, group_position_number: auction.ticket_number }, transaction });
+  const en = await Enrollment.findOne({ where: { company_id: auction.company_id, group_id: auction.group_id, group_position_number: auction.ticket_number, delete_status: 0 }, transaction });
   if (!en) return null;
 
   const pos = await prizePosition(auction, en, { transaction });
@@ -273,6 +273,7 @@ async function getMemberStatus(enrollmentId) {
   let pendingMonths = 0;
   let paidUpTo = null;
   let currentInstallment = 0;
+  const pendingBreakdown = [];
 
   for (const inst of installments) {
     currentInstallment = Math.max(currentInstallment, inst.installment_no);
@@ -282,26 +283,36 @@ async function getMemberStatus(enrollmentId) {
     if (due > 0) {
       dues += due;
       pendingMonths += 1; // each instalment due up to today that is not fully paid (partly paid counts)
+      const d = new Date(inst.due_date);
+      const monthStr = `${d.toLocaleString('en-US', { month: 'short' }).toUpperCase()} ${d.getFullYear()}`;
+      pendingBreakdown.push({
+        installment_no: inst.installment_no,
+        due_date: inst.due_date,
+        month: monthStr,
+        payable_amount: payable,
+        paid_amount: paid,
+        pending_amount: due
+      });
     } else {
       const d = new Date(inst.due_date);
       paidUpTo = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}`;
     }
   }
-  return { current_installment: currentInstallment, dues: round2(dues), pending_months: pendingMonths, paid_up_to: paidUpTo };
+  return { current_installment: currentInstallment, dues: round2(dues), pending_months: pendingMonths, paid_up_to: paidUpTo, pending_breakdown: pendingBreakdown };
 }
 
-async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymentId, auction_id, group_id, ticket_number, payment_id }) {
+async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymentId, enrollmentId, auction_id, group_id, ticket_number, payment_id, enrollment_id }) {
   // The API body is snake_case; internal callers pass camelCase.
   auctionId = auctionId || auction_id;
   groupId = groupId || group_id;
   ticketNumber = ticketNumber || ticket_number;
   paymentId = paymentId || payment_id;
-  if (!auctionId && !(groupId && ticketNumber)) throw new Error('Choose a group and ticket, or an auction.');
-  let enrollmentId = null;
-  if (auctionId) {
+  enrollmentId = enrollmentId || enrollment_id;
+  if (!auctionId && !enrollmentId && !(groupId && ticketNumber)) throw new Error('Choose a group and ticket, or an auction.');
+  if (auctionId && !enrollmentId) {
     const a = await Auction.findOne({ where: { id: auctionId, company_id: companyId } });
     if (!a) throw new Error('Auction not found.');
-    const en = await Enrollment.findOne({ where: { group_id: a.group_id, group_position_number: a.ticket_number, company_id: companyId } });
+    const en = await Enrollment.findOne({ where: { group_id: a.group_id, group_position_number: a.ticket_number, company_id: companyId, delete_status: 0 } });
     if (!en) throw new Error('Ticket not found.');
     enrollmentId = en.id;
   }

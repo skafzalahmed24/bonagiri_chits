@@ -1032,6 +1032,7 @@ const frequencyFromModeName = (name) => {
  * Used by enrollment and by the late-join preview so the two can never disagree.
  */
 const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrollmentId = null } = {}) => {
+  const peerType = mappedType === 3 ? 1 : mappedType;
   const peerRows = await sequelize.query(`
     SELECT ci.enrollment_id
     FROM chits_installments ci
@@ -1039,10 +1040,10 @@ const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrol
     WHERE e.group_id = :groupId
       AND e.delete_status = 0
       AND e.id <> :excludeId
-      AND ci.type = :mappedType
+      AND ci.type = :peerType
     LIMIT 1
   `, {
-    replacements: { groupId: group.id, excludeId: excludeEnrollmentId || -1, mappedType },
+    replacements: { groupId: group.id, excludeId: excludeEnrollmentId || -1, peerType },
     type: sequelize.QueryTypes.SELECT,
     transaction
   });
@@ -1055,7 +1056,7 @@ const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrol
     });
     if (peerInstallments.length > 0) {
       return peerInstallments.map((p) => ({
-        type: p.type,
+        type: mappedType,
         installment_no: p.installment_no,
         due_date: toDateStr(p.due_date),
         payable_amount: p.payable_amount
@@ -1099,11 +1100,8 @@ const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrol
       const d = new Date(initialDateStr);
       d.setDate(d.getDate() + 7 * (i - 1));
       dueDateStr = asDateStr(d);
-    } else if (mappedType === 3) {
-      const d = new Date(initialDateStr);
-      d.setDate(d.getDate() + (i - 1));
-      dueDateStr = asDateStr(d);
     } else {
+      // Monthly chits, and Daily payment mode (client clarification: daily payments towards monthly installments).
       // Pin to the 1st before moving months so short months can't overflow, then clamp.
       const d = new Date(initialDateStr);
       d.setDate(1);
@@ -2063,8 +2061,11 @@ const getAllEnrollmentDetailsService = async (res, company_id, min, max, search,
         { model: Area, as: 'area', attributes: ['area_name'] },
         { model: City, as: 'nominee_city', attributes: ['city_name'] }
       ],
-      // id tie-breaker: rows created in the same instant must not shuffle between pages.
-      order: [['createdAt', 'DESC'], ['id', 'DESC']]
+      // When filtered by group, tickets should be ordered ascending by ticket number (sheet row 87).
+      // Otherwise, default to most recently created enrollments first.
+      order: (group_id || hasFromRange || hasToRange)
+        ? [['group_position_number', 'ASC'], ['id', 'ASC']]
+        : [['createdAt', 'DESC'], ['id', 'DESC']]
     });
 
     // Compute stats for current filter

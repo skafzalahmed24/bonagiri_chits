@@ -1708,16 +1708,40 @@ class ReportService {
     const MODE = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank', 5: 'Mixed', 6: 'From Advance' };
     const GROUP_STATUS = { 0: 'Upcoming', 1: 'Running', 2: 'Completed' };
     const dateStr = (d) => (d ? String(d).slice(0, 10) : null);
+    const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
+    const fmtMonth = (dateVal) => {
+      if (!dateVal) return '';
+      const parts = String(dateVal).slice(0, 10).split('-');
+      if (parts.length < 2) return '';
+      const mIdx = parseInt(parts[1], 10) - 1;
+      return `${MONTH_NAMES[mIdx] || ''} ${parts[0]}`;
+    };
+
+    const company = await Company.findByPk(company_id, {
+      attributes: ['id', 'company_name', 'company_address'],
+    });
 
     const member = await Member.findOne({
       where: { id: member_id, company_id },
-      attributes: ['id', 'name', 'member_id', 'mobile_number'],
+      attributes: ['id', 'name', 'member_id', 'mobile_number', 'upload_image', 'rep_by_first_name', 'address_info_address'],
     });
     if (!member) throw new Error('Member not found');
 
     const enrollments = await Enrollment.findAll({
       where: { company_id, subscriber_id: member.id, delete_status: 0 },
-      include: [{ model: ChitsGroup, as: 'group', attributes: ['id', 'group_name', 'chit_amount', 'no_of_installments', 'chits_group_status', 'chit_start_date', 'commencement_date', 'chit_end_date'], required: true }],
+      include: [
+        {
+          model: ChitsGroup, as: 'group',
+          attributes: [
+            'id', 'group_name', 'chit_amount', 'no_of_installments', 'chits_group_status',
+            'chit_start_date', 'commencement_date', 'chit_end_date', 'term_date',
+            'pso_number', 'pso_date', 'chit_agreement_number', 'ca_date', 'company_commission'
+          ],
+          required: true
+        },
+        { model: Member, as: 'collection_agent', attributes: ['id', 'name'], required: false },
+        { model: Member, as: 'business_agent', attributes: ['id', 'name'], required: false },
+      ],
       order: [['enrollment_date', 'ASC'], ['id', 'ASC']],
     });
     const tickets = enrollments.map((e) => ({
@@ -1731,7 +1755,19 @@ class ReportService {
     const chosen = wanted ? enrollments.filter((e) => wanted.has(String(e.id))) : enrollments;
     const base = {
       as_on_date: asOn,
-      member: { id: member.id, name: member.name, member_code: member.member_id, mobile_number: member.mobile_number || '' },
+      company: {
+        name: company?.company_name || 'BONAGIRI CHITS',
+        address: company?.company_address || '15-1-26/2, Potti Sriramulu Road, Bonagiri Complex, Mandapeta-533308',
+      },
+      member: {
+        id: member.id,
+        name: member.name,
+        member_code: member.member_id,
+        mobile_number: member.mobile_number || '',
+        rep_by: member.rep_by_first_name || '',
+        photo: member.upload_image || null,
+        address: member.address_info_address || '',
+      },
       tickets,
     };
     if (chosen.length === 0) {
@@ -1745,15 +1781,35 @@ class ReportService {
     const payments = installments.length
       ? await CustomerPayment.findAll({
           where: { chits_installment_id: { [Op.in]: installments.map((i) => i.id) }, payment_status: 1, payment_date: { [Op.lte]: asOn } },
+          attributes: [
+            'id', 'chits_installment_id', 'receipt_number', 'tr_series', 'tr_number',
+            'payment_date', 'payment_mode', 'received_amount', 'penalty_paid',
+            'charges_amount', 'cheque_number', 'narration', 'collection_agent_amount_id', 'createdAt'
+          ],
           order: [['payment_date', 'ASC'], ['createdAt', 'ASC']],
         })
       : [];
     const wonRows = await Auction.findAll({
       where: { company_id, group_id: { [Op.in]: [...new Set(chosen.map((e) => e.group_id))] } },
-      attributes: ['group_id', 'ticket_number'],
+      attributes: ['id', 'group_id', 'ticket_number', 'auction_number', 'auction_date', 'chit_amount', 'bid_loss', 'company_commission', 'dividend', 'bid_payable'],
       raw: true,
     });
     const won = new Set(wonRows.map((a) => `${a.group_id}:${a.ticket_number}`));
+    const auctionByGroupTicket = new Map(wonRows.map((a) => [`${a.group_id}:${a.ticket_number}`, a]));
+
+    const wonAuctionIds = wonRows.map((a) => a.id);
+    const prizePayments = wonAuctionIds.length ? await PrizePayment.findAll({
+      where: { auction_id: { [Op.in]: wonAuctionIds }, is_deleted: 0 },
+      attributes: ['auction_id', 'amount', 'payment_date'],
+      raw: true
+    }) : [];
+    const prizePaidByAuction = new Map();
+    prizePayments.forEach((p) => {
+      const cur = prizePaidByAuction.get(p.auction_id) || { amount: 0, date: null };
+      cur.amount += parseFloat(p.amount) || 0;
+      if (!cur.date || p.payment_date > cur.date) cur.date = p.payment_date;
+      prizePaidByAuction.set(p.auction_id, cur);
+    });
 
     const instByEnrollment = new Map();
     installments.forEach((i) => {
@@ -1783,10 +1839,144 @@ class ReportService {
       const upcoming = list.find((i) => dateStr(i.due_date) >= asOn) || null;
       const monthlyRef = upcoming || list[list.length - 1] || null;
       const g = e.group;
+
+      const grossInst = round2((parseFloat(g.chit_amount) || 0) / (parseInt(g.no_of_installments, 10) || 1));
+      const instMap = new Map(list.map((i) => [i.id, i]));
+      const enPayments = payments.filter((p) => instMap.has(p.chits_installment_id));
+
+      // Calculate running receipts and Cr/Dr balance for Form VII
+      let cumPaid = 0;
+      let cumPayable = 0;
+      const seenInst = new Set();
+      const receiptsTable = enPayments.map((p) => {
+        const inst = instMap.get(p.chits_installment_id);
+        if (inst && !seenInst.has(inst.id)) {
+          seenInst.add(inst.id);
+          cumPayable += round2(inst.payable_amount);
+        }
+        const recAmt = parseFloat(p.received_amount) || 0;
+        const penAmt = parseFloat(p.penalty_paid) || 0;
+        const chgAmt = parseFloat(p.charges_amount) || 0;
+        const totalReceipt = round2(recAmt + penAmt + chgAmt);
+        cumPaid += recAmt;
+
+        const diff = round2(cumPaid - cumPayable);
+        let creditDue = '0 Dr';
+        if (diff > 0.005) {
+          creditDue = `${Math.round(diff)} Cr`;
+        } else if (diff < -0.005) {
+          creditDue = `${Math.round(Math.abs(diff))} Dr`;
+        }
+
+        const netPayable = inst ? round2(inst.payable_amount) : grossInst;
+        const divAmt = round2(Math.max(0, grossInst - netPayable));
+        const trNo = p.tr_series && p.tr_number ? `${p.tr_series} / ${p.tr_number}` : (p.receipt_number || '—');
+        const monthStr = inst ? `${inst.installment_no} ${fmtMonth(inst.due_date)}` : '';
+
+        return {
+          id: p.id,
+          receipt_date: dateStr(p.payment_date),
+          receipt_no: trNo,
+          mode: MODE[Number(p.payment_mode)] || 'Cash',
+          cheque_no: p.cheque_number || '',
+          month_year: monthStr,
+          dividend: divAmt,
+          net_payable: netPayable,
+          inst_amount: grossInst,
+          sub_amount: round2(recAmt),
+          charges: round2(chgAmt),
+          discount: 0,
+          rect_total: totalReceipt,
+          credit_due: creditDue,
+          remarks: p.narration || '',
+        };
+      });
+
+      // Calculate dues table for unpaid/remaining installments (Form VII Page 2)
+      const unpaidInsts = list.filter((i) => {
+        const paid = paidByInst.get(i.id) || 0;
+        return (round2(i.payable_amount) - paid) > 0.005;
+      });
+
+      let dueSum = 0;
+      const duesTable = unpaidInsts.map((i) => {
+        const payable = round2(i.payable_amount);
+        const paid = paidByInst.get(i.id) || 0;
+        const netDue = round2(payable - paid);
+        const divAmt = round2(Math.max(0, grossInst - payable));
+        dueSum += netDue;
+        return {
+          installment_no: i.installment_no,
+          month: fmtMonth(i.due_date),
+          dividend: divAmt,
+          net_due: netDue,
+        };
+      });
+
+      const creditBalance = Math.max(0, round2(cumPaid - cumPayable));
+      const balanceDue = round2(Math.max(0, dueSum - creditBalance));
+      const totalDue = round2(balanceDue + penalty);
+
+      const duesSummary = {
+        due: round2(dueSum),
+        less_at_cr: creditBalance,
+        balance_due: balanceDue,
+        penalty,
+        bank_charges: 0,
+        inc_charges: 0,
+        other_charges: 0,
+        total_due: totalDue,
+      };
+
+      // Auction Particulars (Form VII Page 2)
+      let auctionParticulars = null;
+      const au = auctionByGroupTicket.get(`${e.group_id}:${e.group_position_number}`);
+      if (au) {
+        const prPaid = prizePaidByAuction.get(au.id) || { amount: 0, date: null };
+        const chitAmt = parseFloat(au.chit_amount) || parseFloat(g.chit_amount) || 0;
+        const compComm = parseFloat(au.company_commission) || 0;
+        const bidPayable = parseFloat(au.bid_payable) || 0;
+        const divMembers = Math.max(0, (parseFloat(au.bid_loss) || 0) - compComm);
+        const paidAmt = round2(prPaid.amount || 0);
+        const balanceAmt = round2(Math.max(0, bidPayable - paidAmt));
+
+        auctionParticulars = {
+          date_of_auction: dateStr(au.auction_date),
+          auction_no: au.auction_number,
+          chit_amount: chitAmt,
+          company_commission: compComm,
+          dividend_to_members: divMembers,
+          bid_payable: bidPayable,
+          bp_adjustments: 0,
+          balance_amount: balanceAmt,
+          paid_amount: paidAmt,
+          payment_date: dateStr(prPaid.date) || '',
+        };
+      }
+
+      const totalExpected = round2(list.reduce((s, i) => s + (parseFloat(i.payable_amount) || 0), 0));
+      const agentName = (e.collection_agent && e.collection_agent.name) || (e.business_agent && e.business_agent.name) || '';
+
       return {
         enrollment_id: e.id,
         group_name: g.group_name,
         ticket_number: e.group_position_number,
+        chit_reference: `${g.group_name} /${e.group_position_number}`,
+        group_value: round2(g.chit_amount),
+        no_of_installments: g.no_of_installments,
+        commence_date: dateStr(g.commencement_date || g.chit_start_date),
+        closing_date: dateStr(g.term_date || g.chit_end_date),
+        ledger_balance: round2(Math.max(0, (parseFloat(g.chit_amount) || 0) - paidAmount)),
+        pso_ca_number: `${g.pso_number || '0'}-${g.chit_agreement_number || '0'}`,
+        enrol_date: dateStr(e.enrollment_date),
+        last_paid_date: enPayments.length ? dateStr(enPayments[enPayments.length - 1].payment_date) : null,
+        paid_upto: paidCount,
+        position: won.has(`${e.group_id}:${e.group_position_number}`) ? 'PS' : 'SB',
+        to_be_paid: totalExpected || round2(g.chit_amount),
+        paid: paidAmount,
+        balance_due: pendingAmount,
+        rep_by: member.rep_by_first_name || '',
+        agent_name: agentName,
         group_status: GROUP_STATUS[Number(g.chits_group_status)] || 'Running',
         chit_value: round2(g.chit_amount),
         duration_months: g.no_of_installments,
@@ -1802,6 +1992,10 @@ class ReportService {
         pending_amount: pendingAmount,
         penalty,
         total_payable: round2(pendingAmount + penalty),
+        receipts_table: receiptsTable,
+        dues_table: duesTable,
+        dues_summary: duesSummary,
+        auction_particulars: auctionParticulars,
       };
     });
 

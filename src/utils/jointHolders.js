@@ -143,10 +143,10 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
     where: { id: { [Op.in]: ids } },
     attributes: ['id', 'subscriber_id', 'main_holder_share'],
     include: [
-      { model: Member, as: 'subscriber', attributes: ['id', 'name'] },
+      { model: Member, as: 'subscriber', attributes: ['id', 'name', 'mobile_number'] },
       {
         model: EnrollmentJointHolder, as: 'joint_holders', required: false, where: { removed_on: null },
-        attributes: ['id', 'member_id', 'share_percent'], include: [{ model: Member, as: 'member', attributes: ['id', 'name'] }]
+        attributes: ['id', 'member_id', 'share_percent'], include: [{ model: Member, as: 'member', attributes: ['id', 'name', 'mobile_number'] }]
       }
     ]
   });
@@ -177,8 +177,8 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
     const jointTotal = joint.reduce((s, j) => s + (parseFloat(j.share_percent) || 0), 0);
     const mainShare = parseFloat(e.main_holder_share) || Math.max(0, 100 - jointTotal);
     const holders = [
-      { member_id: Number(e.subscriber_id), name: e.subscriber && e.subscriber.name, share: mainShare },
-      ...joint.map((j) => ({ member_id: Number(j.member.id), name: j.member.name, share: parseFloat(j.share_percent) || 0 })),
+      { member_id: Number(e.subscriber_id), name: e.subscriber && e.subscriber.name, mobile_number: e.subscriber && e.subscriber.mobile_number, share: mainShare },
+      ...joint.map((j) => ({ member_id: Number(j.member.id), name: j.member.name, mobile_number: j.member && j.member.mobile_number, share: parseFloat(j.share_percent) || 0 })),
     ].map((h) => ({ ...h, due: 0, penalty: 0, chit: 0, due_count: 0, paid_count: 0 }));
 
     installments.filter((i) => i.enrollment_id === e.id).forEach((i) => {
@@ -229,7 +229,7 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
         }
       }
       return {
-        label: String.fromCharCode(65 + i), member_id: h.member_id, name: h.name, share_percent: h.share, due_amount: round2(h.due),
+        label: String.fromCharCode(65 + i), member_id: h.member_id, name: h.name, mobile_number: h.mobile_number || '', share_percent: h.share, due_amount: round2(h.due),
         penalty_amount: hPen,
         over_due_days_count: hOverdueDays,
         daily_penalty: hDaily,
