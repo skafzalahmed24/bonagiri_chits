@@ -210,6 +210,7 @@ router.post('/enrollment/get-by-id', authMiddleware.authenticateToken, authMiddl
 router.post('/upcoming-chit/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), validate(adminValidation.getByIdSchema), adminController.getUpcomingChitById);
 router.post('/suit-file-information/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), validate(adminValidation.getByIdSchema), adminController.getSuitFileInformationById);
 router.post('/auction/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.getByIdSchema), adminController.getAuctionById);
+router.post('/auction/payout-breakdown', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.getByIdSchema), adminController.getAuctionPayoutBreakdown);
 
 
 router.post('/group-under-static-list/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), validate(adminValidation.getAllGroupUnderStaticListsSchema), adminController.getAllGroupUnderStaticLists);

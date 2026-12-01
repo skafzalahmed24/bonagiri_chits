@@ -19,6 +19,7 @@ const {
   Member,
   ChitsInstallment,
   Enrollment,
+  EnrollmentJointHolder,
   MemberAdvance,
   AdvanceRefund,
   PrizePayment,
@@ -894,17 +895,18 @@ class ReportService {
 
       const payable = parseFloat(inst.payable_amount) || 0;
       const pending = Math.max(0, payable - (paidByInstallment[inst.id] || 0));
+      // Penalty still owed: what the instalment carries, less any penalty already paid on it.
+      const penalty = Math.max(0, (parseFloat(inst.penalty_amount) || 0) - (penaltyPaidByInstallment[inst.id] || 0));
       // Instalment status for the Group-wise report (sheet rows 34 / 37): every instalment due by the date counts,
       // paid ones too, so "4/20 Completed, 2 Paid, 2 Pending" can be shown.
       const agg = dueAgg[inst.enrollment_id] || (dueAgg[inst.enrollment_id] = { due: 0, paid: 0, chit: 0, paidAmt: 0 });
       agg.due += 1;
       agg.chit += payable;
       agg.paidAmt += payable - pending;
-      if (pending <= 0) agg.paid += 1;
-      if (pending <= 0) return;
+      if (pending <= 0.005) agg.paid += 1;
+      // Include installments whose principal is paid in full when they still carry unpaid penalty (sheet row 90).
+      if (pending <= 0.005 && penalty <= 0.005) return;
 
-      // Penalty still owed: what the instalment carries, less any penalty already paid on it.
-      const penalty = Math.max(0, (parseFloat(inst.penalty_amount) || 0) - (penaltyPaidByInstallment[inst.id] || 0));
       const b = bucketOf(e);
       const bk = String(b.id);
 
@@ -914,17 +916,18 @@ class ReportService {
       const bucket = buckets[bk];
       bucket.outstanding_amount += pending;
       bucket.penalty_amount += penalty;
-      bucket.installments_count += 1;
+      if (pending > 0.005) bucket.installments_count += 1;
 
       const mk = e.subscriber.id + ':' + e.id;
+      const owesJoint = (h) => h.due_amount > 0.005 || h.penalty_amount > 0.005;
       if (!bucket.membersMap[mk]) {
         bucket.membersMap[mk] = {
           enrollment_id: e.id,
           member_id: e.subscriber.id,
-          name: (holderDues[e.id] && holderDues[e.id].some((h) => h.due_amount > 0.005))
-            ? holderDues[e.id].filter((h) => h.due_amount > 0.005).map((h) => h.name).join(' & ')
+          name: (holderDues[e.id] && holderDues[e.id].some(owesJoint))
+            ? holderDues[e.id].filter(owesJoint).map((h) => h.name).join(' & ')
             : (holderNames[e.id] || e.subscriber.name),
-          ...(holderDues[e.id] ? { holders: holderDues[e.id].filter((h) => h.due_amount > 0.005) } : {}),
+          ...(holderDues[e.id] ? { holders: holderDues[e.id].filter(owesJoint) } : {}),
           member_code: e.subscriber.member_id,
           mobile_number: e.subscriber.mobile_number,
           group_name: (e.group && e.group.group_name) || '',
@@ -950,15 +953,17 @@ class ReportService {
       }
       const m = bucket.membersMap[mk];
       m.outstanding_amount += pending;
-      m.installments_count += 1;
       m.penalty_amount += penalty;
-      // "Current" is the instalment due in the as-on month; everything before it is arrears.
-      if (String(inst.due_date).slice(0, 7) === String(asOn).slice(0, 7)) m.current_due += pending;
-      else m.previous_due += pending;
-      const instNo = parseInt(inst.installment_no, 10);
-      if (!Number.isNaN(instNo)) {
-        if (m.first_installment_no === null || instNo < m.first_installment_no) m.first_installment_no = instNo;
-        if (m.last_installment_no === null || instNo > m.last_installment_no) m.last_installment_no = instNo;
+      if (pending > 0.005) {
+        m.installments_count += 1;
+        // "Current" is the instalment due in the as-on month; everything before it is arrears.
+        if (String(inst.due_date).slice(0, 7) === String(asOn).slice(0, 7)) m.current_due += pending;
+        else m.previous_due += pending;
+        const instNo = parseInt(inst.installment_no, 10);
+        if (!Number.isNaN(instNo)) {
+          if (m.first_installment_no === null || instNo < m.first_installment_no) m.first_installment_no = instNo;
+          if (m.last_installment_no === null || instNo > m.last_installment_no) m.last_installment_no = instNo;
+        }
       }
 
       membersSeen.add(String(e.subscriber.id));
@@ -1727,8 +1732,22 @@ class ReportService {
     });
     if (!member) throw new Error('Member not found');
 
+    const jointMemberships = await EnrollmentJointHolder.findAll({
+      where: { member_id: member.id, removed_on: null },
+      attributes: ['enrollment_id', 'share_percent'],
+      raw: true,
+    });
+    const jointMembershipIds = jointMemberships.map((j) => j.enrollment_id);
+
     const enrollments = await Enrollment.findAll({
-      where: { company_id, subscriber_id: member.id, delete_status: 0 },
+      where: {
+        company_id,
+        delete_status: 0,
+        [Op.or]: [
+          { subscriber_id: member.id },
+          ...(jointMembershipIds.length ? [{ id: { [Op.in]: jointMembershipIds } }] : []),
+        ],
+      },
       include: [
         {
           model: ChitsGroup, as: 'group',
@@ -1739,17 +1758,37 @@ class ReportService {
           ],
           required: true
         },
+        { model: Member, as: 'subscriber', attributes: ['id', 'name', 'mobile_number'], required: false },
+        {
+          model: EnrollmentJointHolder, as: 'joint_holders',
+          required: false,
+          where: { removed_on: null },
+          attributes: ['id', 'member_id', 'share_percent'],
+          include: [{ model: Member, as: 'member', attributes: ['id', 'name', 'mobile_number'], required: false }],
+        },
         { model: Member, as: 'collection_agent', attributes: ['id', 'name'], required: false },
         { model: Member, as: 'business_agent', attributes: ['id', 'name'], required: false },
       ],
       order: [['enrollment_date', 'ASC'], ['id', 'ASC']],
     });
-    const tickets = enrollments.map((e) => ({
-      enrollment_id: e.id,
-      group_name: e.group.group_name,
-      ticket_number: e.group_position_number,
-      group_status: GROUP_STATUS[Number(e.group.chits_group_status)] || 'Running',
-    }));
+    const holderNamesMap = await holderNamesByEnrollment(enrollments.map((e) => e.id));
+    const tickets = enrollments.map((e) => {
+      const jointList = (e.joint_holders || []).filter((j) => j.member);
+      const isJoint = jointList.length > 0;
+      const jointTotal = jointList.reduce((s, j) => s + (parseFloat(j.share_percent) || 0), 0);
+      const mainShare = parseFloat(e.main_holder_share) || Math.max(0, 100 - jointTotal);
+      const myJoint = jointList.find((j) => Number(j.member_id) === Number(member.id));
+      const myShare = Number(e.subscriber_id) === Number(member.id) ? mainShare : (myJoint ? (parseFloat(myJoint.share_percent) || 0) : 100);
+      return {
+        enrollment_id: e.id,
+        group_name: e.group.group_name,
+        ticket_number: e.group_position_number,
+        group_status: GROUP_STATUS[Number(e.group.chits_group_status)] || 'Running',
+        is_joint: isJoint,
+        member_share_percent: isJoint ? myShare : 100,
+        holder_names: holderNamesMap[e.id] || (e.subscriber ? e.subscriber.name : member.name),
+      };
+    });
 
     const wanted = Array.isArray(enrollment_ids) && enrollment_ids.length ? new Set(enrollment_ids.map(String)) : null;
     const chosen = wanted ? enrollments.filter((e) => wanted.has(String(e.id))) : enrollments;
@@ -1804,6 +1843,8 @@ class ReportService {
       raw: true
     }) : [];
     const prizePaidByAuction = new Map();
+    const holderDues = await holderDuesByEnrollment(chosen.map((e) => e.id), asOn);
+    const ticketMetaById = new Map(tickets.map((t) => [t.enrollment_id, t]));
     prizePayments.forEach((p) => {
       const cur = prizePaidByAuction.get(p.auction_id) || { amount: 0, date: null };
       cur.amount += parseFloat(p.amount) || 0;
@@ -1956,9 +1997,14 @@ class ReportService {
 
       const totalExpected = round2(list.reduce((s, i) => s + (parseFloat(i.payable_amount) || 0), 0));
       const agentName = (e.collection_agent && e.collection_agent.name) || (e.business_agent && e.business_agent.name) || '';
+      const tkMeta = ticketMetaById.get(e.id) || {};
 
       return {
         enrollment_id: e.id,
+        is_joint: !!tkMeta.is_joint,
+        member_share_percent: tkMeta.member_share_percent ?? 100,
+        holder_names: tkMeta.holder_names || member.name,
+        joint_holders: holderDues[e.id] || [],
         group_name: g.group_name,
         ticket_number: e.group_position_number,
         chit_reference: `${g.group_name} /${e.group_position_number}`,

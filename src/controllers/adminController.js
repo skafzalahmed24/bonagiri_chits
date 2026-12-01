@@ -642,6 +642,26 @@ const getAuctionProgress = async (req, res) => {
   }
 };
 
+// Payout breakdown for an auction (tester sheet row 89): recipient, payment date, method, source account, deductions, net paid.
+const getAuctionPayoutBreakdown = async (req, res) => {
+  try {
+    const companyId = await adminService.resolveCompanyIdForAuth(req.user);
+    if (!companyId) return errorResponse(res, statusCodes.FORBIDDEN, 'Insufficient permissions');
+    const { id } = req.body || {};
+    const data = await require('../services/prizePaymentService').getAuctionPayoutBreakdown({
+      companyId,
+      auctionId: id,
+    });
+    return successResponse(res, statusCodes.OK, 'Auction payout breakdown retrieved successfully', data);
+  } catch (error) {
+    console.error('Error in getAuctionPayoutBreakdown:', error);
+    if (error.message === 'Auction not found.') {
+      return errorResponse(res, statusCodes.NOT_FOUND, error.message);
+    }
+    return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');
+  }
+};
+
 const deleteAuction = async (req, res) => {
   try {
     const { id } = req.body || {};
@@ -1882,6 +1902,7 @@ module.exports = {
   storeOrUpdateAuction,
   getAllAuctions,
   getAuctionProgress,
+  getAuctionPayoutBreakdown,
   deleteAuction,
   getAllSubcategories,
   getAgentByAgentType,

@@ -1032,7 +1032,7 @@ const frequencyFromModeName = (name) => {
  * Used by enrollment and by the late-join preview so the two can never disagree.
  */
 const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrollmentId = null } = {}) => {
-  const peerType = mappedType === 3 ? 1 : mappedType;
+  const peerType = (mappedType === 2 || mappedType === 3) ? 1 : mappedType;
   const peerRows = await sequelize.query(`
     SELECT ci.enrollment_id
     FROM chits_installments ci
@@ -1096,12 +1096,9 @@ const buildGroupSchedule = async (group, mappedType, { transaction, excludeEnrol
     let dueDateStr;
     if (i === 1) {
       dueDateStr = asDateStr(dateIterator);
-    } else if (mappedType === 2) {
-      const d = new Date(initialDateStr);
-      d.setDate(d.getDate() + 7 * (i - 1));
-      dueDateStr = asDateStr(d);
     } else {
-      // Monthly chits, and Daily payment mode (client clarification: daily payments towards monthly installments).
+      // Monthly chits, Weekly (type 2), and Daily (type 3) payment modes all share the group's monthly due schedule
+      // (Weekly/Daily define how often the member makes payments, not the chit's duration).
       // Pin to the 1st before moving months so short months can't overflow, then clamp.
       const d = new Date(initialDateStr);
       d.setDate(1);
@@ -2385,8 +2382,19 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
 
     let enrollmentWhere = { group_id, delete_status: 0 };
     if (enrollment_id) { enrollmentWhere.id = enrollment_id; }
-    if (member_id) { enrollmentWhere.subscriber_id = member_id; }
-    if (member_id) { enrollmentWhere.subscriber_id = member_id; }
+    if (member_id) {
+      const jointMemberships = await EnrollmentJointHolder.findAll({
+        where: { member_id, removed_on: null },
+        attributes: ['enrollment_id'],
+        raw: true
+      });
+      const jointIds = jointMemberships.map(j => j.enrollment_id);
+      if (jointIds.length > 0) {
+        enrollmentWhere[Op.or] = [{ subscriber_id: member_id }, { id: { [Op.in]: jointIds } }];
+      } else {
+        enrollmentWhere.subscriber_id = member_id;
+      }
+    }
 
     const enrollments = await Enrollment.findAll({
       where: enrollmentWhere,
@@ -2410,6 +2418,14 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
               model: Member,
               as: 'subscriber',
               attributes: ['id', 'name']
+            },
+            {
+              model: EnrollmentJointHolder,
+              as: 'joint_holders',
+              where: { removed_on: null },
+              required: false,
+              attributes: ['id', 'member_id', 'share_percent'],
+              include: [{ model: Member, as: 'member', attributes: ['id', 'name'], required: false }]
             }
           ]
         },
@@ -2417,9 +2433,13 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
           model: CustomerPayment,
           as: 'payments',
           where: { payment_status: 1 },
-          required: false // LEFT JOIN
+          required: false, // LEFT JOIN
+          include: [
+            { model: CollectionAgentAmount, as: 'collection_submission', attributes: ['member_id'], required: false }
+          ]
         }
       ],
+      distinct: true,
       limit,
       offset,
       order: [
@@ -2462,11 +2482,58 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
         }
       }
 
+      const en = inst.enrollment;
+      const jointList = en && Array.isArray(en.joint_holders) ? en.joint_holders.filter(j => j.member) : [];
+      const isJoint = jointList.length > 0;
+      const payableNum = parseFloat(inst.payable_amount || 0);
+      let jointHoldersOut = [];
+      let holderNamesStr = en && en.subscriber ? en.subscriber.name : '';
+
+      if (isJoint) {
+        const jointTotal = jointList.reduce((s, j) => s + (parseFloat(j.share_percent) || 0), 0);
+        const mainShare = parseFloat(en.main_holder_share) || Math.max(0, 100 - jointTotal);
+        const rawHolders = [
+          { member_id: Number(en.subscriber_id), name: en.subscriber?.name || '', share_percent: mainShare },
+          ...jointList.map(j => ({
+            member_id: Number(j.member_id),
+            name: j.member?.name || '',
+            share_percent: parseFloat(j.share_percent) || 0
+          }))
+        ];
+        holderNamesStr = rawHolders.map(h => h.name).filter(Boolean).join(' & ');
+        jointHoldersOut = rawHolders.map(h => {
+          const ratio = h.share_percent / 100;
+          let hPaid = 0;
+          (inst.payments || []).forEach(p => {
+            const amt = parseFloat(p.received_amount || 0);
+            const payer = p.collection_submission
+              ? Number(p.collection_submission.member_id)
+              : (p.payer_member_id ? Number(p.payer_member_id) : null);
+            if (payer == null) hPaid += amt * ratio;
+            else if (payer === h.member_id) hPaid += amt;
+          });
+          const hPayable = Math.round(payableNum * ratio * 100) / 100;
+          const hPaidRound = Math.round(hPaid * 100) / 100;
+          const hDue = Math.round(Math.max(0, hPayable - hPaidRound) * 100) / 100;
+          return {
+            member_id: h.member_id,
+            name: h.name,
+            share_percent: h.share_percent,
+            payable_amount: hPayable,
+            paid_amount: hPaidRound,
+            due_amount: hDue
+          };
+        });
+      }
+
       return {
         id: inst.id,
         enrollment_id: inst.enrollment_id,
         subscriber: inst.enrollment && inst.enrollment.subscriber ? inst.enrollment.subscriber : null,
         group_position_number: inst.enrollment ? inst.enrollment.group_position_number : null,
+        is_joint: isJoint,
+        holder_names: holderNamesStr,
+        joint_holders: jointHoldersOut,
         installment_no: inst.installment_no,
         due_date: inst.due_date,
         payable_amount: inst.payable_amount,
@@ -6457,9 +6524,17 @@ const getAuctionByIdService = async (res, id, companyId) => {
     if (!auction) return errorResponse(res, statusCodes.NOT_FOUND, 'Auction not found');
     
     const { getGroupCompanySeats } = require('../utils/schemeHelpers');
+    const { getAuctionPayoutBreakdown } = require('./prizePaymentService');
     const seats = await getGroupCompanySeats(auction.group_id, auction.group);
     const data = auction.toJSON ? auction.toJSON() : auction;
     data.is_company_seat = seats.includes(Number(data.ticket_number));
+    if (!data.is_company_seat) {
+      const breakdown = await getAuctionPayoutBreakdown({ companyId, auctionId: data.id }).catch(() => null);
+      if (breakdown) {
+        data.payout_breakdown = breakdown;
+        data.holder_names = breakdown.recipient;
+      }
+    }
     
     return successResponse(res, statusCodes.OK, 'Auction retrieved successfully', data);
   } catch (error) {

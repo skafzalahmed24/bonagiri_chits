@@ -4,9 +4,11 @@ const { successResponse, errorResponse } = require('../utils/responseHelper');
 const {
   Member,
   Enrollment,
+  EnrollmentJointHolder,
   ChitsGroup,
   ChitsInstallment,
   CustomerPayment,
+  CollectionAgentAmount,
   Auction,
   CustomerVisit,
   MemberDocument,
@@ -17,6 +19,7 @@ const {
   StaffUser,
   sequelize
 } = require('../models');
+const { holderNamesByEnrollment } = require('../utils/jointHolders');
 
 /**
  * Generates Member 360° Comprehensive Activity & Financial Health Report with Smart Scoring & Star Rating
@@ -64,21 +67,49 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
 
     const memberId = member.id;
 
-    // 1. Fetch Enrollments with ChitsGroup
+    // 1. Fetch Enrollments (sole AND joint memberships) with ChitsGroup
+    const jointMemberships = await EnrollmentJointHolder.findAll({
+      where: { member_id: memberId, removed_on: null },
+      attributes: ['enrollment_id', 'share_percent'],
+      raw: true
+    });
+    const jointMembershipIds = jointMemberships.map(j => j.enrollment_id);
+
     const enrollments = await Enrollment.findAll({
-      where: { subscriber_id: memberId, delete_status: 0 },
+      where: {
+        delete_status: 0,
+        [Op.or]: [
+          { subscriber_id: memberId },
+          ...(jointMembershipIds.length > 0 ? [{ id: { [Op.in]: jointMembershipIds } }] : [])
+        ]
+      },
       include: [
         {
           model: ChitsGroup,
           as: 'group',
           where: { is_deleted_status: 0 },
           required: true
+        },
+        {
+          model: Member,
+          as: 'subscriber',
+          attributes: ['id', 'name'],
+          required: false
+        },
+        {
+          model: EnrollmentJointHolder,
+          as: 'joint_holders',
+          where: { removed_on: null },
+          required: false,
+          attributes: ['id', 'member_id', 'share_percent'],
+          include: [{ model: Member, as: 'member', attributes: ['id', 'name'], required: false }]
         }
       ],
       order: [['createdAt', 'DESC']]
     });
 
     const enrollmentIds = enrollments.map(e => e.id);
+    const holderNamesMap = await holderNamesByEnrollment(enrollmentIds);
 
     // 2. Fetch all ChitsInstallments and nested CustomerPayments
     const installments = await ChitsInstallment.findAll({
@@ -88,17 +119,43 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
           model: CustomerPayment,
           as: 'payments',
           where: { payment_status: 1 },
-          required: false
+          required: false,
+          include: [
+            { model: CollectionAgentAmount, as: 'collection_submission', attributes: ['member_id'], required: false }
+          ]
         }
       ],
       order: [['installment_no', 'ASC']]
     });
 
-    // 3. Flatten payments
+    // Helper: share ratio and holder membership metadata per enrollment
+    const enrollmentMetaById = new Map();
+    enrollments.forEach(enr => {
+      const jointList = (enr.joint_holders || []).filter(j => j.member);
+      const isJoint = jointList.length > 0;
+      const jointTotal = jointList.reduce((s, j) => s + (parseFloat(j.share_percent) || 0), 0);
+      const mainShare = parseFloat(enr.main_holder_share) || Math.max(0, 100 - jointTotal);
+      const myJoint = jointList.find(j => Number(j.member_id) === Number(memberId));
+      const sharePercent = !isJoint
+        ? 100
+        : (Number(enr.subscriber_id) === Number(memberId)
+            ? mainShare
+            : (myJoint ? (parseFloat(myJoint.share_percent) || 0) : 0));
+      enrollmentMetaById.set(enr.id, { isJoint, sharePercent, ratio: sharePercent / 100 });
+    });
+
+    // 3. Flatten payments attributable to this member
     const allPayments = [];
     installments.forEach(inst => {
+      const meta = enrollmentMetaById.get(inst.enrollment_id) || { isJoint: false, ratio: 1 };
       if (inst.payments && inst.payments.length > 0) {
         inst.payments.forEach(p => {
+          if (meta.isJoint) {
+            const payer = p.collection_submission
+              ? Number(p.collection_submission.member_id)
+              : (p.payer_member_id ? Number(p.payer_member_id) : null);
+            if (payer != null && payer !== Number(memberId)) return;
+          }
           allPayments.push({
             ...p.toJSON(),
             installment_no: inst.installment_no,
@@ -111,13 +168,29 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
       }
     });
 
-    // 4. Fetch All Auctions won by member
-    const wonAuctions = await Auction.findAll({
-      where: { bidder_id: memberId },
+    // 4. Fetch All Auctions won by member OR by any of member's enrolled (including joint) tickets
+    const enrolledGroupIds = [...new Set(enrollments.map(e => e.group_id))];
+    const candidateAuctions = await Auction.findAll({
+      where: {
+        [Op.or]: [
+          { bidder_id: memberId },
+          ...(enrolledGroupIds.length > 0 ? [{ group_id: { [Op.in]: enrolledGroupIds } }] : [])
+        ]
+      },
       include: [
         { model: ChitsGroup, as: 'group', attributes: ['id', 'group_name', 'chit_amount'] }
       ],
       order: [['auction_date', 'DESC']]
+    });
+
+    const wonAuctions = candidateAuctions.filter(a => {
+      if (Number(a.bidder_id) === Number(memberId)) return true;
+      return enrollments.some(enr => {
+        if (enr.group_id !== a.group_id) return false;
+        if (a.ticket_number != null) return Number(a.ticket_number) === Number(enr.group_position_number);
+        const holderIds = [Number(enr.subscriber_id), ...(enr.joint_holders || []).map(j => Number(j.member_id))];
+        return a.bidder_id != null && holderIds.includes(Number(a.bidder_id));
+      });
     });
 
     // 5. Fetch Field Customer Visits
@@ -157,8 +230,10 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
 
     const chitGroupsReport = enrollments.map((enr) => {
       const grp = enr.group;
+      const meta = enrollmentMetaById.get(enr.id) || { isJoint: false, sharePercent: 100, ratio: 1 };
       const chitVal = parseFloat(grp.chit_amount) || parseFloat(grp.chit_value) || 0;
-      totalChitPortfolioValue += chitVal;
+      const myChitVal = Math.round(chitVal * meta.ratio * 100) / 100;
+      totalChitPortfolioValue += myChitVal;
 
       const grpStatus = Number(grp.chits_group_status);
       if (grpStatus === 2) {
@@ -167,25 +242,40 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
         activeChitsCount++;
       }
 
-      // Filter installments & payments for this enrollment
+      // Filter installments & payments for this enrollment (attributed by holder share on joint tickets)
       const grpInstallments = installments.filter(inst => inst.enrollment_id === enr.id);
       let grpDemand = 0;
       let grpPaid = 0;
       let grpPenalty = 0;
 
       grpInstallments.forEach(inst => {
-        grpDemand += parseFloat(inst.payable_amount) || 0;
+        grpDemand += (parseFloat(inst.payable_amount) || 0) * meta.ratio;
         if (inst.payments && inst.payments.length > 0) {
           inst.payments.forEach(p => {
-            grpPaid += parseFloat(p.received_amount) || 0;
-            grpPenalty += parseFloat(p.penalty_paid) || 0;
+            const amt = parseFloat(p.received_amount) || 0;
+            const pen = parseFloat(p.penalty_paid) || 0;
+            if (!meta.isJoint) {
+              grpPaid += amt;
+              grpPenalty += pen;
+            } else {
+              const payer = p.collection_submission
+                ? Number(p.collection_submission.member_id)
+                : (p.payer_member_id ? Number(p.payer_member_id) : null);
+              if (payer == null) {
+                grpPaid += amt * meta.ratio;
+                grpPenalty += pen * meta.ratio;
+              } else if (payer === Number(memberId)) {
+                grpPaid += amt;
+                grpPenalty += pen;
+              }
+            }
           });
         }
       });
 
       // If installments table is empty, use default chit installment
       if (grpInstallments.length === 0) {
-        grpDemand = parseFloat(grp.installment_amount) || 0;
+        grpDemand = (parseFloat(grp.installment_amount) || 0) * meta.ratio;
       }
 
       totalDemandedAmount += grpDemand;
@@ -194,31 +284,43 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
 
       const grpPending = Math.max(0, grpDemand - grpPaid);
 
-      // Check if won this group
-      const grpWonAuction = wonAuctions.find(a => a.group_id === grp.id);
+      // Check if this specific ticket won an auction (joint tickets share the win)
+      const grpWonAuction = wonAuctions.find(a =>
+        a.group_id === grp.id &&
+        (a.ticket_number != null
+          ? Number(a.ticket_number) === Number(enr.group_position_number)
+          : true)
+      );
       const isWinner = !!grpWonAuction;
       let winningDetails = null;
 
       if (grpWonAuction) {
-        const prizeAmt = parseFloat(grpWonAuction.bid_payable) || parseFloat(grpWonAuction.net_payable) || (chitVal - (parseFloat(grpWonAuction.bid_amount) || 0));
+        const prizeAmt = (parseFloat(grpWonAuction.bid_payable) || parseFloat(grpWonAuction.net_payable) || (chitVal - (parseFloat(grpWonAuction.bid_amount) || 0))) * meta.ratio;
         totalPrizeMoneyReceived += prizeAmt;
         winningDetails = {
           auction_number: grpWonAuction.auction_number,
           auction_date: grpWonAuction.auction_date,
           bid_amount: parseFloat(grpWonAuction.bid_amount) || 0,
-          prize_money: prizeAmt,
+          prize_money: Math.round(prizeAmt * 100) / 100,
           dividend_per_share: parseFloat(grpWonAuction.dividend) || 0
         };
       }
+
+      const rawMonthlyInst = parseFloat(grp.installment_amount) || (grp.no_of_installments ? chitVal / grp.no_of_installments : 0);
 
       return {
         enrollment_id: enr.id,
         group_id: grp.id,
         group_name: grp.group_name,
-        chit_value: chitVal,
-        monthly_installment: parseFloat(grp.installment_amount) || 0,
-        total_months: grp.no_of_months,
+        chit_value: myChitVal,
+        ticket_chit_value: chitVal,
+        monthly_installment: Math.round(rawMonthlyInst * meta.ratio * 100) / 100,
+        ticket_monthly_installment: Math.round(rawMonthlyInst * 100) / 100,
+        total_months: grp.no_of_months || grp.no_of_installments,
         ticket_number: enr.group_position_number || enr.chit_number || null,
+        is_joint: meta.isJoint,
+        share_percent: meta.sharePercent,
+        holder_names: holderNamesMap[enr.id] || (enr.subscriber ? enr.subscriber.name : member.name),
         group_status: grpStatus === 2 ? 'Completed' : (grpStatus === 1 ? 'Active' : 'Not Started'),
         total_installments_count: grpInstallments.length,
         total_demanded: Math.round(grpDemand * 100) / 100,

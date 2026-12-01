@@ -1322,6 +1322,164 @@ async function reverseAdjustment({ companyId, customer_payment_id, reason, user 
   });
 }
 
+async function getAuctionPayoutBreakdown({ companyId, auctionId }) {
+  const { ChitsInstallment } = require('../models');
+  const modeLabel = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank transfer' };
+  const typeLabel = { 1: 'Bid Payment', 2: 'Bid Advance', 3: 'Opening Paid' };
+
+  const auction = await Auction.findOne({
+    where: { id: auctionId, company_id: companyId },
+    include: [
+      { model: ChitsGroup, as: 'group', attributes: ['id', 'group_name', 'chit_amount'] },
+      { model: Member, as: 'bidder', attributes: ['id', 'name', 'member_id'] }
+    ]
+  });
+  if (!auction) throw new Error('Auction not found.');
+
+  let enrollment = null;
+  if (auction.ticket_number != null) {
+    enrollment = await Enrollment.findOne({
+      where: {
+        company_id: companyId,
+        group_id: auction.group_id,
+        group_position_number: auction.ticket_number,
+        delete_status: 0
+      },
+      include: [{ model: Member, as: 'subscriber', attributes: ['id', 'name'] }]
+    });
+  } else if (auction.bidder_id) {
+    enrollment = await Enrollment.findOne({
+      where: {
+        company_id: companyId,
+        group_id: auction.group_id,
+        subscriber_id: auction.bidder_id,
+        delete_status: 0
+      },
+      include: [{ model: Member, as: 'subscriber', attributes: ['id', 'name'] }]
+    });
+  }
+
+  const hNames = enrollment ? await holderNamesByEnrollment([enrollment.id]) : {};
+  const recipient = (enrollment && hNames[enrollment.id]) || enrollment?.subscriber?.name || auction.bidder?.name || '—';
+
+  const paymentRows = await PrizePayment.findAll({
+    where: {
+      company_id: companyId,
+      auction_id: auction.id,
+      payment_type: { [Sequelize.Op.in]: [1, 3] },
+      is_deleted: 0
+    },
+    include: [{ model: PaymentAccount, as: 'account', attributes: ['id', 'name', 'account_type'] }],
+    order: [['payment_date', 'ASC'], ['split_part', 'ASC'], ['createdAt', 'ASC']]
+  });
+
+  const disbursements = paymentRows.map((p) => ({
+    id: p.id,
+    voucher_number: p.voucher_number,
+    payment_date: p.payment_date,
+    payment_type: p.payment_type,
+    payment_type_label: typeLabel[p.payment_type] || 'Bid Payment',
+    payment_mode: p.payment_mode,
+    payment_mode_label: p.payment_type === 3 ? 'Opening Paid' : (modeLabel[p.payment_mode] || '—'),
+    account_name: p.account ? p.account.name : null,
+    account_type: p.account ? p.account.account_type : null,
+    cheque_number: p.cheque_number || null,
+    cheque_date: p.cheque_date || null,
+    reference_no: p.reference_no || null,
+    amount: round2(p.amount),
+    narration: p.narration || null
+  }));
+
+  const adjInclude = [{
+    model: ChitsInstallment,
+    as: 'installment',
+    required: false,
+    attributes: ['id', 'installment_no'],
+    include: [{
+      model: Enrollment,
+      as: 'enrollment',
+      required: false,
+      attributes: ['id', 'group_position_number'],
+      include: [{ model: ChitsGroup, as: 'group', required: false, attributes: ['id', 'group_name'] }]
+    }]
+  }];
+
+  const prizeAdjs = await CustomerPayment.findAll({
+    where: { prize_auction_id: auction.id, payment_mode: 7, payment_status: 1 },
+    include: adjInclude,
+    order: [['payment_date', 'ASC']]
+  });
+
+  const advAdjs = enrollment
+    ? await CustomerPayment.findAll({
+        where: { adjust_from_enrollment_id: enrollment.id, payment_mode: 8, payment_status: 1 },
+        include: adjInclude,
+        order: [['payment_date', 'ASC']]
+      })
+    : [];
+
+  const advPayments = enrollment
+    ? await PrizePayment.findAll({
+        where: { company_id: companyId, enrollment_id: enrollment.id, payment_type: 2, is_deleted: 0 },
+        include: [
+          { model: ChitsGroup, as: 'group', attributes: ['id', 'group_name'] },
+          { model: PaymentAccount, as: 'account', attributes: ['id', 'name', 'account_type'] }
+        ],
+        order: [['payment_date', 'ASC']]
+      })
+    : [];
+
+  const deductions = [];
+  for (const cp of [...prizeAdjs, ...advAdjs]) {
+    const en = cp.installment?.enrollment;
+    deductions.push({
+      id: cp.id,
+      chit_name: en?.group?.group_name || auction.group?.group_name || '—',
+      ticket_number: en?.group_position_number ?? auction.ticket_number ?? null,
+      installment_no: cp.installment?.installment_no ?? null,
+      type: cp.payment_mode === 7 ? 'Dues Adjusted from Prize' : 'Dues Adjusted from Bid Advance',
+      date: cp.payment_date,
+      reference: cp.receipt_number || null,
+      amount: round2(cp.received_amount)
+    });
+  }
+  for (const ap of advPayments) {
+    deductions.push({
+      id: ap.id,
+      chit_name: ap.group?.group_name || auction.group?.group_name || '—',
+      ticket_number: enrollment?.group_position_number ?? auction.ticket_number ?? null,
+      installment_no: null,
+      type: 'Bid Advance Paid',
+      date: ap.payment_date,
+      reference: ap.voucher_number || null,
+      amount: round2(ap.amount)
+    });
+  }
+
+  const netAmountPaid = round2(disbursements.reduce((s, d) => s + d.amount, 0));
+  const totalDeductions = round2(deductions.reduce((s, d) => s + d.amount, 0));
+  const grossBidPayable = round2(auction.bid_payable);
+  const balancePayable = round2(Math.max(0, auction.prize_net_payable != null ? Number(auction.prize_net_payable) : (grossBidPayable - totalDeductions - netAmountPaid)));
+  const lastPayDate = auction.prize_last_paid_date || (disbursements.length > 0 ? disbursements[disbursements.length - 1].payment_date : null);
+
+  return {
+    auction_id: auction.id,
+    auction_number: auction.auction_number,
+    auction_date: auction.auction_date,
+    group_name: auction.group?.group_name || '—',
+    ticket_number: auction.ticket_number ?? enrollment?.group_position_number ?? null,
+    recipient,
+    prize_status: auction.prize_status ?? 0,
+    payment_date: lastPayDate,
+    gross_bid_payable: grossBidPayable,
+    total_deductions: totalDeductions,
+    net_amount_paid: netAmountPaid,
+    balance_payable: balancePayable,
+    disbursements,
+    deductions
+  };
+}
+
 module.exports = {
   storeSplit,
   recalcPrizeTotals,
@@ -1340,5 +1498,6 @@ module.exports = {
   loadTicket,
   prizePosition,
   advancePosition,
-  getMemberStatus
+  getMemberStatus,
+  getAuctionPayoutBreakdown
 };
