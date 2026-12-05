@@ -30,7 +30,7 @@ const {
 const { getGroupStartDate } = require('./adminService');
 const { Op } = require('sequelize');
 const { prizedTicketIds, holderNamesByEnrollment, holderDuesByEnrollment } = require('../utils/jointHolders');
-const { lastInstalmentDate } = require('../utils/schemeHelpers');
+const { lastInstalmentDate, dividendMonthOf } = require('../utils/schemeHelpers');
 
 // CustomerPayment has no company_id column; scope it through installment -> enrollment.
 const companyPaymentInclude = (company_id) => [{
@@ -1752,8 +1752,8 @@ class ReportService {
         {
           model: ChitsGroup, as: 'group',
           attributes: [
-            'id', 'group_name', 'chit_amount', 'no_of_installments', 'chits_group_status',
-            'chit_start_date', 'commencement_date', 'chit_end_date', 'term_date',
+            'id', 'group_name', 'chit_amount', 'no_of_installments', 'installment_amount', 'scheme_configuration_id',
+            'chits_group_status', 'chit_start_date', 'commencement_date', 'chit_end_date', 'term_date',
             'pso_number', 'pso_date', 'chit_agreement_number', 'ca_date', 'company_commission'
           ],
           required: true
@@ -1830,11 +1830,21 @@ class ReportService {
       : [];
     const wonRows = await Auction.findAll({
       where: { company_id, group_id: { [Op.in]: [...new Set(chosen.map((e) => e.group_id))] } },
-      attributes: ['id', 'group_id', 'ticket_number', 'auction_number', 'auction_date', 'chit_amount', 'bid_loss', 'company_commission', 'dividend', 'bid_payable'],
+      attributes: ['id', 'group_id', 'ticket_number', 'auction_number', 'auction_date', 'chit_amount', 'bid_loss', 'company_commission', 'dividend', 'bid_payable', 'dividend_installment_no'],
       raw: true,
     });
     const won = new Set(wonRows.map((a) => `${a.group_id}:${a.ticket_number}`));
     const auctionByGroupTicket = new Map(wonRows.map((a) => [`${a.group_id}:${a.ticket_number}`, a]));
+    const dividendInstsByGroup = new Map();
+    wonRows.forEach((a) => {
+      if ((parseFloat(a.dividend) || 0) > 0) {
+        const targetNo = dividendMonthOf(a);
+        if (targetNo != null) {
+          if (!dividendInstsByGroup.has(a.group_id)) dividendInstsByGroup.set(a.group_id, new Set());
+          dividendInstsByGroup.get(a.group_id).add(Number(targetNo));
+        }
+      }
+    });
 
     const wonAuctionIds = wonRows.map((a) => a.id);
     const prizePayments = wonAuctionIds.length ? await PrizePayment.findAll({
@@ -1881,7 +1891,10 @@ class ReportService {
       const monthlyRef = upcoming || list[list.length - 1] || null;
       const g = e.group;
 
+      const isFixedScheme = Boolean(g.scheme_configuration_id);
       const grossInst = round2((parseFloat(g.chit_amount) || 0) / (parseInt(g.no_of_installments, 10) || 1));
+      const baseInst = round2(parseFloat(g.installment_amount) || grossInst);
+      const dividendMonths = isFixedScheme ? new Set() : (dividendInstsByGroup.get(g.id) || new Set());
       const instMap = new Map(list.map((i) => [i.id, i]));
       const enPayments = payments.filter((p) => instMap.has(p.chits_installment_id));
 
@@ -1909,8 +1922,11 @@ class ReportService {
           creditDue = `${Math.round(Math.abs(diff))} Dr`;
         }
 
-        const netPayable = inst ? round2(inst.payable_amount) : grossInst;
-        const divAmt = round2(Math.max(0, grossInst - netPayable));
+        const netPayable = inst ? round2(inst.payable_amount) : baseInst;
+        // Only treat the gap below baseInst as dividend when an open-auction dividend actually targeted this instalment.
+        const hasDividend = inst && dividendMonths.has(Number(inst.installment_no));
+        const divAmt = hasDividend ? round2(Math.max(0, baseInst - netPayable)) : 0;
+        const instAmt = divAmt > 0 ? round2(netPayable + divAmt) : netPayable;
         const trNo = p.tr_series && p.tr_number ? `${p.tr_series} / ${p.tr_number}` : (p.receipt_number || '—');
         const monthStr = inst ? `${inst.installment_no} ${fmtMonth(inst.due_date)}` : '';
 
@@ -1923,7 +1939,7 @@ class ReportService {
           month_year: monthStr,
           dividend: divAmt,
           net_payable: netPayable,
-          inst_amount: grossInst,
+          inst_amount: instAmt,
           sub_amount: round2(recAmt),
           charges: round2(chgAmt),
           discount: 0,
@@ -1944,7 +1960,8 @@ class ReportService {
         const payable = round2(i.payable_amount);
         const paid = paidByInst.get(i.id) || 0;
         const netDue = round2(payable - paid);
-        const divAmt = round2(Math.max(0, grossInst - payable));
+        const hasDividend = dividendMonths.has(Number(i.installment_no));
+        const divAmt = hasDividend ? round2(Math.max(0, baseInst - payable)) : 0;
         dueSum += netDue;
         return {
           installment_no: i.installment_no,
@@ -2017,7 +2034,7 @@ class ReportService {
         enrol_date: dateStr(e.enrollment_date),
         last_paid_date: enPayments.length ? dateStr(enPayments[enPayments.length - 1].payment_date) : null,
         paid_upto: paidCount,
-        position: won.has(`${e.group_id}:${e.group_position_number}`) ? 'PS' : 'SB',
+        position: won.has(`${e.group_id}:${e.group_position_number}`) ? 'PS' : 'NPS',
         to_be_paid: totalExpected || round2(g.chit_amount),
         paid: paidAmount,
         balance_due: pendingAmount,

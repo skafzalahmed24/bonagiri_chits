@@ -205,47 +205,59 @@ function dividendMonthOf(auction) {
   return auction.dividend_installment_no != null ? Number(auction.dividend_installment_no) : Number(auction.auction_number);
 }
 
+const findSchemePriceRow = (pricesArray, instNo) =>
+  pricesArray.find((r) => Number(r?.month) === Number(instNo)) || pricesArray[Number(instNo) - 1] || null;
+
+const FULLY_PAID_INSTALLMENT_SUBQUERY = `
+  (SELECT cp.chits_installment_id
+   FROM customer_payments cp
+   JOIN chits_installments ci2 ON ci2.id = cp.chits_installment_id
+   WHERE cp.payment_status = 1 AND cp.chits_installment_id IS NOT NULL
+   GROUP BY cp.chits_installment_id, ci2.payable_amount
+   HAVING COALESCE(SUM(cp.received_amount), 0) >= ci2.payable_amount - 0.005)
+`;
+
 async function applyWinnerSchemeAdjustments(auctionData, schemeConfig, winnerEnrollmentId, transaction = null) {
   if (!schemeConfig || !winnerEnrollmentId) return;
 
-  const winMonth = auctionData.auction_number;
-  const PAID_INSTALLMENT_SUBQUERY = '(SELECT chits_installment_id FROM customer_payments WHERE payment_status = 1 AND chits_installment_id IS NOT NULL)';
-  
+  const winMonth = Number(auctionData.auction_number);
+  const schemeType = Number(schemeConfig.scheme_type);
+
   const remainingWhere = {
     enrollment_id: winnerEnrollmentId,
     installment_no: { [Op.gt]: winMonth },
-    id: { [Op.notIn]: sequelize.literal(PAID_INSTALLMENT_SUBQUERY) }
+    id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) }
   };
 
   const options = transaction ? { transaction } : {};
 
-  if (schemeConfig.scheme_type === 62 /* WITHDRAWN */) {
+  if (schemeType === 62 /* WITHDRAWN */) {
     const pricesArray = schemeConfig.prices
       ? (typeof schemeConfig.prices === 'string' ? JSON.parse(schemeConfig.prices) : schemeConfig.prices)
       : [];
 
-    const winMonthRow = pricesArray[winMonth - 1];
+    const winMonthRow = findSchemePriceRow(pricesArray, winMonth);
     if (winMonthRow?.withdrawn != null) {
       await ChitsInstallment.update(
         { payable_amount: parseFloat(winMonthRow.withdrawn) },
-        { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth }, ...options }
+        { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth, id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) } }, ...options }
       );
     }
 
     const futureInstallments = await ChitsInstallment.findAll({ where: remainingWhere, ...options });
 
     for (const inst of futureInstallments) {
-      const row = pricesArray[inst.installment_no - 1];
+      const row = findSchemePriceRow(pricesArray, inst.installment_no);
       if (row?.withdrawn != null) {
         await inst.update({ payable_amount: parseFloat(row.withdrawn) }, options);
       }
     }
   }
 
-  if (schemeConfig.scheme_type === 63 /* FIXED_ADDING */) {
+  if (schemeType === 63 /* FIXED_ADDING */) {
     await ChitsInstallment.update(
       { payable_amount: 0 },
-      { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth }, ...options }
+      { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth, id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) } }, ...options }
     );
     const addingAmount = parseFloat(schemeConfig.chit_value) * (parseFloat(schemeConfig.adding_percentage) / 100);
     await ChitsInstallment.increment(
@@ -254,11 +266,50 @@ async function applyWinnerSchemeAdjustments(auctionData, schemeConfig, winnerEnr
     );
   }
 
-  if (schemeConfig.scheme_type === 64 || schemeConfig.scheme_type === 65) {
+  if (schemeType === 64 || schemeType === 65) {
     await ChitsInstallment.update(
       { payable_amount: 0 },
-      { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth }, ...options }
+      { where: { enrollment_id: winnerEnrollmentId, installment_no: winMonth, id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) } }, ...options }
     );
+  }
+}
+
+/** Restore a former fixed-chit winner's unpaid installments back to base Not Withdrawn values when an auction winner changes. */
+async function revertWinnerSchemeAdjustments(previousWinMonth, schemeConfig, previousEnrollmentId, transaction = null) {
+  if (!schemeConfig || !previousEnrollmentId) return;
+  const schemeType = Number(schemeConfig.scheme_type);
+  const options = transaction ? { transaction } : {};
+  const whereUnpaid = {
+    enrollment_id: previousEnrollmentId,
+    installment_no: { [Op.gte]: Number(previousWinMonth) },
+    id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) }
+  };
+
+  if (schemeType === 62) {
+    const pricesArray = schemeConfig.prices
+      ? (typeof schemeConfig.prices === 'string' ? JSON.parse(schemeConfig.prices) : schemeConfig.prices)
+      : [];
+    const insts = await ChitsInstallment.findAll({ where: whereUnpaid, ...options });
+    for (const inst of insts) {
+      const row = findSchemePriceRow(pricesArray, inst.installment_no);
+      if (row?.not_withdrawn != null) {
+        await inst.update({ payable_amount: parseFloat(row.not_withdrawn) }, options);
+      }
+    }
+  } else if (schemeType === 63) {
+    const baseInst = parseFloat(schemeConfig.installment) || 0;
+    await ChitsInstallment.update({ payable_amount: baseInst }, { where: whereUnpaid, ...options });
+  } else if (schemeType === 64 || schemeType === 65) {
+    const pricesArray = schemeConfig.prices
+      ? (typeof schemeConfig.prices === 'string' ? JSON.parse(schemeConfig.prices) : schemeConfig.prices)
+      : [];
+    const row = findSchemePriceRow(pricesArray, Number(previousWinMonth));
+    if (row?.installment != null) {
+      await ChitsInstallment.update(
+        { payable_amount: parseFloat(row.installment) },
+        { where: { enrollment_id: previousEnrollmentId, installment_no: Number(previousWinMonth), id: { [Op.notIn]: sequelize.literal(FULLY_PAID_INSTALLMENT_SUBQUERY) } }, ...options }
+      );
+    }
   }
 }
 
@@ -458,6 +509,7 @@ module.exports = {
   getSchemeWinningAmount,
   getSchemeOriginalAmount,
   applyWinnerSchemeAdjustments,
+  revertWinnerSchemeAdjustments,
   applyOpenAuctionAdjustments,
   calculateOpenAuctionFinancials,
   validateOpenAuctionBid,

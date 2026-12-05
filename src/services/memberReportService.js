@@ -227,6 +227,7 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
     let totalPrizeMoneyReceived = 0;
     let activeChitsCount = 0;
     let completedChitsCount = 0;
+    const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
 
     const chitGroupsReport = enrollments.map((enr) => {
       const grp = enr.group;
@@ -307,6 +308,8 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
       }
 
       const rawMonthlyInst = parseFloat(grp.installment_amount) || (grp.no_of_installments ? chitVal / grp.no_of_installments : 0);
+      const upcomingInst = grpInstallments.find((i) => String(i.due_date || '').slice(0, 10) >= todayStr) || grpInstallments[grpInstallments.length - 1] || null;
+      const effectiveMonthlyInst = upcomingInst ? (parseFloat(upcomingInst.payable_amount) || 0) : rawMonthlyInst;
 
       return {
         enrollment_id: enr.id,
@@ -314,8 +317,8 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
         group_name: grp.group_name,
         chit_value: myChitVal,
         ticket_chit_value: chitVal,
-        monthly_installment: Math.round(rawMonthlyInst * meta.ratio * 100) / 100,
-        ticket_monthly_installment: Math.round(rawMonthlyInst * 100) / 100,
+        monthly_installment: Math.round(effectiveMonthlyInst * meta.ratio * 100) / 100,
+        ticket_monthly_installment: Math.round(effectiveMonthlyInst * 100) / 100,
         total_months: grp.no_of_months || grp.no_of_installments,
         ticket_number: enr.group_position_number || enr.chit_number || null,
         is_joint: meta.isJoint,

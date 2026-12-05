@@ -264,8 +264,8 @@ const storeOrUpdateChitsGroup = async (req, res) => {
 const getAllChitsGroupDetails = async (req, res) => {
   try {
     const comp_id = await adminService.resolveCompanyIdForAuth(req.user);
-    const { min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date } = req.body || {};
-    return await adminService.getAllChitsGroupDetailsService(res, comp_id, min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date);
+    const { min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date, sort } = req.body || {};
+    return await adminService.getAllChitsGroupDetailsService(res, comp_id, min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date, sort);
   } catch (error) {
     console.error('Error in getAllChitsGroupDetails:', error);
     return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');

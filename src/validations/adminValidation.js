@@ -511,7 +511,8 @@ const getAllChitsGroupSchema = Joi.object({
   not_status: Joi.number().integer().valid(0, 1).optional(),
   chits_group_status: Joi.number().integer().valid(0, 1, 2).allow(null).optional(),
   from_date: Joi.date().iso().allow('', null).optional(),
-  to_date: Joi.date().iso().allow('', null).optional()
+  to_date: Joi.date().iso().allow('', null).optional(),
+  sort: Joi.string().valid('chit_value_asc', 'chit_value_desc').allow('', null).optional()
 });
 
 const getAgentLeaderboardSchema = Joi.object({

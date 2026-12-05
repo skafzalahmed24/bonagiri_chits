@@ -6,7 +6,7 @@ const { successResponse, errorResponse } = require('../utils/responseHelper');
 const { Company, Member, Route, Area, ChitsGroup, Country, State, District, City, StaticDropdownsList, StaticDropdownSubcategoryList, Enrollment, ChitsInstallment, UpcomingChit, SuitFileInformation, Auction, AgentTargetEntry, GroupUnderStaticList, AccountCreationDetail, ContactUs, FAQ, TermsPrivacy, SelfChit, ConfigureBusinessAgentCommission, HistoryBusinessAgent, CollectionAgentAmount, CustomerPayment, Gallery, FixedSchemeChitsConfiguration, Role, StaffUser, AuditLog, MemberDocument, MemberReferral, CustomerVisit, PaymentAccount, MemberAdvance, NotificationHistory, EnrollmentJointHolder, SelfTransfer, BorrowRepay, sequelize } = require('../models');
 const { generateTokens, verifyRefreshToken, generateResetToken, verifyResetToken } = require('../utils/jwtHelper');
 const { compactStaffPermissions } = require('../utils/authHelpers');
-const { applyWinnerSchemeAdjustments, getSchemeWinningAmount, applyOpenAuctionAdjustments, calculateOpenAuctionFinancials, validateOpenAuctionBid, nextOpenAuctionNumber, isFinalOpenMonth, dividendTargetMonth, lastInstalmentDate, getGroupCompanySeats, extractCompanySeats, auctionPrizeKeyFieldsChanged } = require('../utils/schemeHelpers');
+const { applyWinnerSchemeAdjustments, revertWinnerSchemeAdjustments, getSchemeWinningAmount, applyOpenAuctionAdjustments, calculateOpenAuctionFinancials, validateOpenAuctionBid, nextOpenAuctionNumber, isFinalOpenMonth, dividendTargetMonth, lastInstalmentDate, getGroupCompanySeats, extractCompanySeats, auctionPrizeKeyFieldsChanged } = require('../utils/schemeHelpers');
 const { Op } = require('sequelize');
 const SystemSettingsService = require('./systemSettingsService');
 const twilioService = require('./twilioService');
@@ -1409,7 +1409,7 @@ const storeOrUpdateChitsGroupService = async (res, data = {}) => {
   }
 };
 
-const getAllChitsGroupDetailsService = async (res, company_id, min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date) => {
+const getAllChitsGroupDetailsService = async (res, company_id, min, max, search, enrollment_status, not_status, chits_group_status, from_date, to_date, sort) => {
   try {
     const limit = parseInt(max, 10) || 10;
     const offset = parseInt(min, 10) || 0;
@@ -1441,10 +1441,21 @@ const getAllChitsGroupDetailsService = async (res, company_id, min, max, search,
       })
     };
 
+    let orderClause = [['createdAt', 'DESC']];
+    if (sort === 'chit_value_asc' || sort === 'chit_value_desc') {
+      const valueDir = sort === 'chit_value_desc' ? 'DESC' : 'ASC';
+      orderClause = [
+        [sequelize.literal(`COALESCE("ChitsGroup"."chit_amount", 0) ${valueDir}`)],
+        [sequelize.literal("UPPER(SUBSTRING(TRIM(\"ChitsGroup\".\"group_name\") FROM '(?:^|[\\s\\-/\\(])([A-Za-z])\\)?$')) ASC NULLS LAST")],
+        [sequelize.literal('LOWER(TRIM("ChitsGroup"."group_name")) ASC')],
+        ['id', 'ASC']
+      ];
+    }
+
     const chitsGroups = await ChitsGroup.findAndCountAll({
       limit, offset,
       where: whereClause,
-      order: [['createdAt', 'DESC']]
+      order: orderClause
     });
 
     const rowsWithCounts = await Promise.all(chitsGroups.rows.map(async (group) => {
@@ -2885,7 +2896,11 @@ const storeOrUpdateAuctionService = async (res, data = {}, userToken) => {
     let createdAuctions = [];
     if (id) {
       const auction = existingAuction;
-      
+      const prevWinnerTicket = auction.ticket_number != null ? Number(auction.ticket_number) : null;
+      const prevBidderId = auction.bidder_id;
+      const prevAuctionNo = auction.auction_number;
+      const prevGroupId = auction.group_id;
+
       await auction.update(auctionData, { transaction });
       auctionResult = auction;
       createdAuctions.push(auction);
@@ -2898,21 +2913,18 @@ const storeOrUpdateAuctionService = async (res, data = {}, userToken) => {
           ? await FixedSchemeChitsConfiguration.findByPk(group.scheme_configuration_id, { transaction })
           : null;
 
-        const winnerTicket = auctionResult.ticket_number != null ? Number(auctionResult.ticket_number) : null;
-        const winnerEnrollment = resolvedBidderId ? await Enrollment.findOne({
-          where: {
-            group_id: resolvedGroupId,
-            subscriber_id: resolvedBidderId,
-            delete_status: 0,
-            ...(winnerTicket ? { group_position_number: winnerTicket } : {})
-          },
-          order: [['group_position_number', 'ASC']],
-          transaction
-        }) : null;
+        let winnerEnrollment = await resolveWinnerEnrollment(resolvedGroupId, resolvedBidderId, auctionResult.ticket_number, transaction);
 
         const effectiveAuctionData = auctionResult.toJSON ? auctionResult.toJSON() : { ...auctionData, ...auctionResult };
 
         if (schemeConfig) {
+          // If the winner changed on edit, restore the previous winner's unpaid installments before applying the new winner's.
+          if (prevBidderId || prevWinnerTicket != null) {
+            const prevEnrollment = await resolveWinnerEnrollment(prevGroupId, prevBidderId, prevWinnerTicket, transaction);
+            if (prevEnrollment && (!winnerEnrollment || prevEnrollment.id !== winnerEnrollment.id)) {
+              await revertWinnerSchemeAdjustments(prevAuctionNo, schemeConfig, prevEnrollment.id, transaction);
+            }
+          }
           if (winnerEnrollment) {
             await applyWinnerSchemeAdjustments(effectiveAuctionData, schemeConfig, winnerEnrollment.id, transaction);
           }
@@ -3007,16 +3019,7 @@ const storeOrUpdateAuctionService = async (res, data = {}, userToken) => {
           const created = await Auction.create(singleAuctionData, { transaction });
           createdAuctions.push(created);
 
-          const winnerEnrollment = wBidderId ? await Enrollment.findOne({
-            where: {
-              group_id: auctionData.group_id,
-              subscriber_id: wBidderId,
-              delete_status: 0,
-              ...(wTicketNumber ? { group_position_number: wTicketNumber } : {})
-            },
-            order: [['group_position_number', 'ASC']],
-            transaction
-          }) : null;
+          const winnerEnrollment = await resolveWinnerEnrollment(auctionData.group_id, wBidderId, wTicketNumber, transaction);
 
           const effectiveAuctionData = created.toJSON ? created.toJSON() : { ...singleAuctionData, ...created };
           if (schemeConfig) {
@@ -3481,22 +3484,74 @@ const getAllAuctionsService = async (res, company_id, group_id, bidder_id, min, 
   }
 };
 
+/** Resolve the enrollment for an auction winner, supporting primary subscribers and joint-ticket holders. */
+async function resolveWinnerEnrollment(groupId, bidderId, ticketNumber, transaction) {
+  if (!groupId) return null;
+  const parsedTicket = ticketNumber != null ? Number(ticketNumber) : null;
+  if (parsedTicket != null && Number.isFinite(parsedTicket)) {
+    const byTicket = await Enrollment.findOne({
+      where: { group_id: groupId, group_position_number: parsedTicket, delete_status: 0 },
+      transaction
+    });
+    if (byTicket) return byTicket;
+  }
+  if (!bidderId) return null;
+  const bidderTickets = await memberTicketsInGroup(groupId, bidderId, { transaction });
+  return (parsedTicket != null
+    ? bidderTickets.find((t) => Number(t.group_position_number) === parsedTicket)
+    : null) || bidderTickets[0] || null;
+}
+
 const deleteAuctionService = async (res, id, companyId) => {
+  let transaction;
   try {
     const auction = await Auction.findOne({ where: { id, company_id: companyId } });
     if (!auction) return errorResponse(res, statusCodes.NOT_FOUND, 'Auction not found');
-    
+
     const { PrizePayment, CustomerPayment } = require('../models');
     const prizePaymentsCount = await PrizePayment.count({ where: { auction_id: id, is_deleted: 0 } });
     const cpCount = await CustomerPayment.count({ where: { prize_auction_id: id, payment_mode: 7, payment_status: 1 } });
-    
+
     if (prizePaymentsCount > 0 || cpCount > 0) {
       return errorResponse(res, statusCodes.BAD_REQUEST, 'Delete its bid payments first.');
     }
-    
-    await auction.destroy();
+
+    transaction = await sequelize.transaction();
+
+    // Revert Fixed Chit winner installment amounts back to Not Withdrawn when their auction win is removed.
+    if (auction.group_id) {
+      const group = await ChitsGroup.findByPk(auction.group_id, { transaction });
+      if (group?.scheme_configuration_id) {
+        const schemeConfig = await FixedSchemeChitsConfiguration.findByPk(group.scheme_configuration_id, { transaction });
+        const winnerEnrollment = await resolveWinnerEnrollment(
+          auction.group_id,
+          auction.bidder_id,
+          auction.ticket_number,
+          transaction
+        );
+        if (schemeConfig && winnerEnrollment) {
+          const siblingWhere = {
+            group_id: auction.group_id,
+            id: { [Op.ne]: auction.id }
+          };
+          if (winnerEnrollment.group_position_number != null) {
+            siblingWhere.ticket_number = winnerEnrollment.group_position_number;
+          } else if (auction.bidder_id) {
+            siblingWhere.bidder_id = auction.bidder_id;
+          }
+          const otherWin = await Auction.findOne({ where: siblingWhere, transaction });
+          if (!otherWin) {
+            await revertWinnerSchemeAdjustments(auction.auction_number, schemeConfig, winnerEnrollment.id, transaction);
+          }
+        }
+      }
+    }
+
+    await auction.destroy({ transaction });
+    await transaction.commit();
     return successResponse(res, statusCodes.OK, 'Auction deleted successfully');
   } catch (error) {
+    if (transaction) await transaction.rollback().catch(() => {});
     console.error('Error in deleteAuctionService:', error);
     return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');
   }
