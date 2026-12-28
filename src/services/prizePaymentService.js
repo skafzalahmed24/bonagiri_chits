@@ -1238,6 +1238,86 @@ async function applyToDues({ companyId, auction_id, chits_installment_id, amount
   });
 }
 
+/**
+ * Bid Payment "Adjust against dues" (tester sheet row 129): the company owes the winner the prize, the winner owes
+ * this ticket's instalments; the agreed amount is set off instead of being paid out. The amount is spread over the
+ * ticket's instalments due up to the business date, oldest first, one B.P.Adj. receipt (mode 7) per instalment,
+ * all in one transaction. Same rule as applyToDues: only the winning ticket's own dues.
+ */
+async function adjustDues({ companyId, auction_id, amount, payment_date, narration, override_reason, user }) {
+  const wanted = round2(amount);
+  if (!(wanted > 0)) throw new Error('Enter the amount to adjust.');
+  const SystemSettingsService = require('./systemSettingsService');
+  const today = new Date(await SystemSettingsService.getBusinessDate()).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+  const pDate = payment_date ? String(payment_date).slice(0, 10) : today;
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(pDate)) throw new Error('Choose a valid date.');
+
+  return db.sequelize.transaction(async (transaction) => {
+    const a = await Auction.findOne({ where: { id: auction_id, company_id: companyId }, transaction, lock: transaction.LOCK.UPDATE });
+    if (!a) throw new Error('Auction not found.');
+    if (pDate < String(a.auction_date).slice(0, 10)) throw new Error('Date cannot be before the auction date.');
+    if (pDate > today) throw new Error('Date cannot be in the future.');
+    const en = await Enrollment.findOne({ where: { company_id: companyId, group_id: a.group_id, group_position_number: a.ticket_number, delete_status: 0 }, transaction });
+    if (!en) throw new Error('Ticket not found.');
+    await loadTicket({ companyId, enrollmentId: en.id, transaction }); // refuses a company chit
+    await enforceLock({ companyId, user, entity: 'receipt', action: 'create', dates: [pDate], overrideReason: override_reason, transaction });
+
+    const pos = await prizePosition(a, en, { transaction });
+    if (wanted > pos.net + 0.005) throw new Error(`Amount cannot be more than the net payable (₹${pos.net}).`);
+
+    // Locked, so a receipt saved at the same moment cannot pay the same instalment twice.
+    const { ChitsInstallment } = require('../models');
+    const { getInstallmentBalance } = require('./installmentBalanceHelper');
+    const installments = await ChitsInstallment.findAll({
+      where: { enrollment_id: en.id, due_date: { [Sequelize.Op.lte]: today } },
+      order: [['due_date', 'ASC'], ['installment_no', 'ASC']],
+      transaction,
+      lock: transaction.LOCK.UPDATE
+    });
+
+    const parts = [];
+    let left = wanted;
+    let totalDue = 0;
+    for (const inst of installments) {
+      const due = round2(Number(inst.payable_amount) - (await getInstallmentBalance(inst.id, transaction)));
+      if (due <= 0) continue;
+      totalDue = round2(totalDue + due);
+      const part = round2(Math.min(due, left));
+      if (part > 0) {
+        parts.push({ inst, part });
+        left = round2(left - part);
+      }
+    }
+    if (left > 0.005) throw new Error(`Amount cannot be more than this ticket's dues up to today (₹${totalDue}).`);
+
+    const recorded_by_name = await userDisplayName(user);
+    const receipts = [];
+    for (const { inst, part } of parts) {
+      const receipt_number = await generateReceiptNumber(companyId, transaction);
+      await CustomerPayment.create({
+        chits_installment_id: inst.id,
+        received_amount: part,
+        payment_status: 1,
+        payment_mode: 7,
+        payment_date: pDate,
+        receipt_number,
+        recorded_by_id: user.id,
+        recorded_by_role: user.role,
+        recorded_by_name,
+        cash_amount: 0,
+        upi_amount: 0,
+        bank_amount: 0,
+        narration: narration || `Adjusted against prize of auction #${a.auction_number}`,
+        prize_auction_id: a.id,
+        adjust_from_enrollment_id: en.id
+      }, { transaction });
+      receipts.push({ receipt_number, installment_no: inst.installment_no, amount: part });
+    }
+    await recalcPrizeTotals(a.id, transaction);
+    return { adjusted_amount: wanted, receipts };
+  });
+}
+
 async function advanceToDues({ companyId, enrollment_id, chits_installment_id, amount, payment_date, narration, user }) {
   await db.sequelize.transaction(async (transaction) => {
     const { enrollment, group, win } = await loadTicket({ companyId, enrollmentId: enrollment_id, transaction });
@@ -1493,6 +1573,7 @@ module.exports = {
   deletePayment,
   payableList,
   applyToDues,
+  adjustDues,
   advanceToDues,
   reverseAdjustment,
   loadTicket,

@@ -1724,6 +1724,14 @@ module.exports = {
     })
   }),
   // Split bid payment (sheet row 42, 66): a cash part and a cheque part of one prize/advance, saved together.
+  // Bid Payment "Adjust against dues" (sheet row 129).
+  adjustPrizeDuesSchema: Joi.object({
+    auction_id: Joi.string().uuid().required(),
+    amount: Joi.number().positive().precision(2).required(),
+    payment_date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+    narration: Joi.string().max(1000).allow(null, '').optional(),
+    override_reason: Joi.string().allow(null, '').optional()
+  }),
   storePrizeSplitSchema: Joi.object({
     id: Joi.number().optional(),
     split_group_id: Joi.string().uuid().allow(null, '').optional(),

@@ -25,12 +25,19 @@ const {
   PrizePayment,
   HistoryBusinessAgent,
   ConfigureBusinessAgentCommission,
+  PenaltyWaiver,
   sequelize,
 } = require('../models');
 const { getGroupStartDate } = require('./adminService');
 const { Op } = require('sequelize');
 const { prizedTicketIds, holderNamesByEnrollment, holderDuesByEnrollment } = require('../utils/jointHolders');
 const { lastInstalmentDate, dividendMonthOf } = require('../utils/schemeHelpers');
+
+/** Today as yyyy-mm-dd by the business date (the real India date unless the dev test tool moved it). */
+const businessDateStr = async () => {
+  const bd = await require('./systemSettingsService').getBusinessDate();
+  return new Date(bd).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+};
 
 // CustomerPayment has no company_id column; scope it through installment -> enrollment.
 const companyPaymentInclude = (company_id) => [{
@@ -1708,9 +1715,11 @@ class ReportService {
    */
   async getMemberAccount({ member_id, enrollment_ids, as_on_date, company_id }) {
     const { penaltyOwed } = require('./installmentBalanceHelper');
-    const asOn = as_on_date || new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    // No date sent = the business date, like every other "as of today" rule (L56).
+    const asOn = as_on_date || (await businessDateStr());
     const round2 = (n) => parseFloat(Number(n || 0).toFixed(2));
-    const MODE = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank', 5: 'Mixed', 6: 'From Advance' };
+    const MODE = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank', 5: 'Mixed', 6: 'From Advance', 7: 'B.P.Adj', 8: 'From Bid Advance' };
+    const daysBetween = (from, to) => Math.max(0, Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000));
     const GROUP_STATUS = { 0: 'Upcoming', 1: 'Running', 2: 'Completed' };
     const dateStr = (d) => (d ? String(d).slice(0, 10) : null);
     const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -1823,9 +1832,19 @@ class ReportService {
           attributes: [
             'id', 'chits_installment_id', 'receipt_number', 'tr_series', 'tr_number',
             'payment_date', 'payment_mode', 'received_amount', 'penalty_paid',
-            'charges_amount', 'cheque_number', 'narration', 'collection_agent_amount_id', 'createdAt'
+            'charges_amount', 'cheque_number', 'narration', 'collection_agent_amount_id', 'payer_member_id', 'createdAt'
           ],
+          include: [{ model: CollectionAgentAmount, as: 'collection_submission', attributes: ['member_id'], required: false }],
           order: [['payment_date', 'ASC'], ['createdAt', 'ASC']],
+        })
+      : [];
+    // Penalty waived on these instalments (sheet row 117), shown in the Discount column.
+    const waivers = installments.length
+      ? await PenaltyWaiver.findAll({
+          where: { company_id, chits_installment_id: { [Op.in]: installments.map((i) => i.id) } },
+          attributes: ['chits_installment_id', 'amount', 'createdAt'],
+          order: [['createdAt', 'ASC']],
+          raw: true,
         })
       : [];
     const wonRows = await Auction.findAll({
@@ -1848,11 +1867,32 @@ class ReportService {
 
     const wonAuctionIds = wonRows.map((a) => a.id);
     const prizePayments = wonAuctionIds.length ? await PrizePayment.findAll({
-      where: { auction_id: { [Op.in]: wonAuctionIds }, is_deleted: 0 },
+      where: { auction_id: { [Op.in]: wonAuctionIds }, is_deleted: 0, payment_type: { [Op.in]: [1, 3] }, payment_date: { [Op.lte]: asOn } },
       attributes: ['auction_id', 'amount', 'payment_date'],
       raw: true
     }) : [];
     const prizePaidByAuction = new Map();
+    // Dues taken out of the prize (B.P.Adj, payment mode 7) and out of a bid advance (mode 8), up to the date (sheet row 129).
+    const bpAdjustedByAuction = new Map();
+    if (wonAuctionIds.length) {
+      const adjRows = await CustomerPayment.findAll({
+        where: { prize_auction_id: { [Op.in]: wonAuctionIds }, payment_mode: 7, payment_status: 1, payment_date: { [Op.lte]: asOn } },
+        attributes: ['prize_auction_id', 'received_amount'],
+        raw: true,
+      });
+      adjRows.forEach((p) => bpAdjustedByAuction.set(p.prize_auction_id, round2((bpAdjustedByAuction.get(p.prize_auction_id) || 0) + (parseFloat(p.received_amount) || 0))));
+    }
+    const advanceByEnrollment = new Map();
+    const addAdvance = (id, amt) => advanceByEnrollment.set(id, round2((advanceByEnrollment.get(id) || 0) + (parseFloat(amt) || 0)));
+    const chosenIds = chosen.map((e) => e.id);
+    (await PrizePayment.findAll({
+      where: { enrollment_id: { [Op.in]: chosenIds }, payment_type: 2, is_deleted: 0, payment_date: { [Op.lte]: asOn } },
+      attributes: ['enrollment_id', 'amount'], raw: true,
+    })).forEach((p) => addAdvance(p.enrollment_id, p.amount));
+    (await CustomerPayment.findAll({
+      where: { adjust_from_enrollment_id: { [Op.in]: chosenIds }, payment_mode: 8, payment_status: 1, payment_date: { [Op.lte]: asOn } },
+      attributes: ['adjust_from_enrollment_id', 'received_amount'], raw: true,
+    })).forEach((p) => addAdvance(p.adjust_from_enrollment_id, p.received_amount));
     const holderDues = await holderDuesByEnrollment(chosen.map((e) => e.id), asOn);
     const ticketMetaById = new Map(tickets.map((t) => [t.enrollment_id, t]));
     prizePayments.forEach((p) => {
@@ -1867,24 +1907,56 @@ class ReportService {
       if (!instByEnrollment.has(i.enrollment_id)) instByEnrollment.set(i.enrollment_id, []);
       instByEnrollment.get(i.enrollment_id).push(i);
     });
+    // Joint ticket (sheet row 112): the account copy is the viewed holder's own. They owe their share of every
+    // instalment; a receipt that names its payer belongs to that holder only, one with no named payer counts for
+    // each holder by share. Same rule as holderDuesByEnrollment and the apps. A single-holder ticket has ratio 1.
+    const enrollmentOfInst = new Map(installments.map((i) => [i.id, i.enrollment_id]));
+    const ratioOf = (enrollmentId) => {
+      const t = ticketMetaById.get(enrollmentId);
+      return t && t.is_joint ? (Number(t.member_share_percent) || 0) / 100 : 1;
+    };
     const paidByInst = new Map();
     const penaltyPaidByInst = new Map();
+    const memberPayments = [];
     payments.forEach((p) => {
-      paidByInst.set(p.chits_installment_id, round2((paidByInst.get(p.chits_installment_id) || 0) + (parseFloat(p.received_amount) || 0)));
-      penaltyPaidByInst.set(p.chits_installment_id, round2((penaltyPaidByInst.get(p.chits_installment_id) || 0) + (parseFloat(p.penalty_paid) || 0)));
+      const enrollmentId = enrollmentOfInst.get(p.chits_installment_id);
+      const isJoint = !!ticketMetaById.get(enrollmentId)?.is_joint;
+      const payer = p.collection_submission ? Number(p.collection_submission.member_id) : (p.payer_member_id ? Number(p.payer_member_id) : null);
+      if (isJoint && payer != null && payer !== Number(member.id)) return; // the other holder's receipt
+      const part = isJoint && payer == null ? ratioOf(enrollmentId) : 1;
+      const mine = {
+        row: p,
+        shared: part !== 1,
+        received: round2((parseFloat(p.received_amount) || 0) * part),
+        penalty: round2((parseFloat(p.penalty_paid) || 0) * part),
+        charges: round2((parseFloat(p.charges_amount) || 0) * part),
+      };
+      memberPayments.push(mine);
+      paidByInst.set(p.chits_installment_id, round2((paidByInst.get(p.chits_installment_id) || 0) + mine.received));
+      penaltyPaidByInst.set(p.chits_installment_id, round2((penaltyPaidByInst.get(p.chits_installment_id) || 0) + mine.penalty));
+    });
+    const waiversByInst = new Map();
+    waivers.forEach((w) => {
+      const on = new Date(w.createdAt).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+      if (on > asOn) return;
+      if (!waiversByInst.has(w.chits_installment_id)) waiversByInst.set(w.chits_installment_id, []);
+      waiversByInst.get(w.chits_installment_id).push({ on, amount: parseFloat(w.amount) || 0 });
     });
 
     const accounts = chosen.map((e) => {
       const list = instByEnrollment.get(e.id) || [];
+      const ratio = ratioOf(e.id);
+      const payableOf = (i) => round2((parseFloat(i.payable_amount) || 0) * ratio);
+      const penaltyDueOf = (i) => penaltyOwed((parseFloat(i.penalty_amount) || 0) * ratio, penaltyPaidByInst.get(i.id) || 0);
       const due = list.filter((i) => dateStr(i.due_date) <= asOn);
       let paidCount = 0; let pendingAmount = 0; let paidAmount = 0; let penalty = 0;
       list.forEach((i) => { paidAmount = round2(paidAmount + (paidByInst.get(i.id) || 0)); });
       due.forEach((i) => {
-        const payable = round2(i.payable_amount);
+        const payable = payableOf(i);
         const paid = paidByInst.get(i.id) || 0;
         if (paid + 0.005 >= payable) paidCount += 1;
         else pendingAmount = round2(pendingAmount + (payable - paid));
-        penalty = round2(penalty + penaltyOwed(i.penalty_amount, penaltyPaidByInst.get(i.id) || 0));
+        penalty = round2(penalty + penaltyDueOf(i));
       });
       // Next due date / monthly due come from the chit schedule: the first instalment on or after the date.
       const upcoming = list.find((i) => dateStr(i.due_date) >= asOn) || null;
@@ -1893,24 +1965,41 @@ class ReportService {
 
       const isFixedScheme = Boolean(g.scheme_configuration_id);
       const grossInst = round2((parseFloat(g.chit_amount) || 0) / (parseInt(g.no_of_installments, 10) || 1));
-      const baseInst = round2(parseFloat(g.installment_amount) || grossInst);
+      const baseInst = round2((parseFloat(g.installment_amount) || grossInst) * ratio);
       const dividendMonths = isFixedScheme ? new Set() : (dividendInstsByGroup.get(g.id) || new Set());
       const instMap = new Map(list.map((i) => [i.id, i]));
-      const enPayments = payments.filter((p) => instMap.has(p.chits_installment_id));
+      const enPayments = memberPayments.filter((m) => instMap.has(m.row.chits_installment_id));
+
+      // Each waiver shows once: on the first receipt of that instalment made on or after the waiver, else on its last receipt.
+      const waivedByReceipt = new Map();
+      (list || []).forEach((i) => {
+        const receiptsOfInst = enPayments.filter((m) => m.row.chits_installment_id === i.id);
+        if (!receiptsOfInst.length) return;
+        (waiversByInst.get(i.id) || []).forEach((w) => {
+          const target = receiptsOfInst.find((m) => dateStr(m.row.payment_date) >= w.on) || receiptsOfInst[receiptsOfInst.length - 1];
+          waivedByReceipt.set(target.row.id, round2((waivedByReceipt.get(target.row.id) || 0) + w.amount * ratio));
+        });
+      });
 
       // Calculate running receipts and Cr/Dr balance for Form VII
       let cumPaid = 0;
       let cumPayable = 0;
       const seenInst = new Set();
-      const receiptsTable = enPayments.map((p) => {
+      const receiptsTable = enPayments.map((m) => {
+        const p = m.row;
         const inst = instMap.get(p.chits_installment_id);
-        if (inst && !seenInst.has(inst.id)) {
+        const recAmt = m.received;
+        const penAmt = m.penalty;
+        const chgAmt = m.charges;
+        // A receipt for charges only is filed under the ticket's first instalment but pays none of it.
+        const chargesOnly = recAmt <= 0 && penAmt <= 0 && chgAmt > 0;
+        // The instalment's amounts show once (sheet row 113): later receipts of the same instalment are flagged.
+        const repeat = chargesOnly || (inst ? seenInst.has(inst.id) : false);
+        if (inst && !repeat) {
           seenInst.add(inst.id);
-          cumPayable += round2(inst.payable_amount);
+          cumPayable += payableOf(inst);
         }
-        const recAmt = parseFloat(p.received_amount) || 0;
-        const penAmt = parseFloat(p.penalty_paid) || 0;
-        const chgAmt = parseFloat(p.charges_amount) || 0;
+        const waived = waivedByReceipt.get(p.id) || 0;
         const totalReceipt = round2(recAmt + penAmt + chgAmt);
         cumPaid += recAmt;
 
@@ -1922,7 +2011,7 @@ class ReportService {
           creditDue = `${Math.round(Math.abs(diff))} Dr`;
         }
 
-        const netPayable = inst ? round2(inst.payable_amount) : baseInst;
+        const netPayable = inst ? payableOf(inst) : baseInst;
         // Only treat the gap below baseInst as dividend when an open-auction dividend actually targeted this instalment.
         const hasDividend = inst && dividendMonths.has(Number(inst.installment_no));
         const divAmt = hasDividend ? round2(Math.max(0, baseInst - netPayable)) : 0;
@@ -1942,7 +2031,11 @@ class ReportService {
           inst_amount: instAmt,
           sub_amount: round2(recAmt),
           charges: round2(chgAmt),
-          discount: 0,
+          // Penalty = what applied on this receipt (paid + waived); Discount = the part waived (sheet rows 116 / 117).
+          penalty: round2(penAmt + waived),
+          discount: waived,
+          same_installment: repeat,
+          shared: m.shared,
           rect_total: totalReceipt,
           credit_due: creditDue,
           remarks: p.narration || '',
@@ -1950,16 +2043,19 @@ class ReportService {
       });
 
       // Calculate dues table for unpaid/remaining installments (Form VII Page 2)
-      const unpaidInsts = list.filter((i) => {
+      // Only instalments due up to the date; a partly paid one stays until it is cleared, and so does one
+      // that still owes penalty (sheet rows 114, 115, 118).
+      const unpaidInsts = due.filter((i) => {
         const paid = paidByInst.get(i.id) || 0;
-        return (round2(i.payable_amount) - paid) > 0.005;
+        return (payableOf(i) - paid) > 0.005 || penaltyDueOf(i) > 0.005;
       });
 
       let dueSum = 0;
       const duesTable = unpaidInsts.map((i) => {
-        const payable = round2(i.payable_amount);
+        const payable = payableOf(i);
         const paid = paidByInst.get(i.id) || 0;
-        const netDue = round2(payable - paid);
+        const netDue = round2(Math.max(0, payable - paid));
+        const penaltyDue = penaltyDueOf(i);
         const hasDividend = dividendMonths.has(Number(i.installment_no));
         const divAmt = hasDividend ? round2(Math.max(0, baseInst - payable)) : 0;
         dueSum += netDue;
@@ -1968,6 +2064,12 @@ class ReportService {
           month: fmtMonth(i.due_date),
           dividend: divAmt,
           net_due: netDue,
+          due_date: dateStr(i.due_date),
+          payable,
+          paid,
+          days_pending: daysBetween(dateStr(i.due_date), asOn),
+          penalty: penaltyDue,
+          total_due: round2(netDue + penaltyDue),
         };
       });
 
@@ -1996,7 +2098,9 @@ class ReportService {
         const bidPayable = parseFloat(au.bid_payable) || 0;
         const divMembers = Math.max(0, (parseFloat(au.bid_loss) || 0) - compComm);
         const paidAmt = round2(prPaid.amount || 0);
-        const balanceAmt = round2(Math.max(0, bidPayable - paidAmt));
+        const bpAdjusted = bpAdjustedByAuction.get(au.id) || 0;
+        const lessAdvance = advanceByEnrollment.get(e.id) || 0;
+        const balanceAmt = round2(Math.max(0, bidPayable - bpAdjusted - lessAdvance - paidAmt));
 
         auctionParticulars = {
           date_of_auction: dateStr(au.auction_date),
@@ -2005,14 +2109,15 @@ class ReportService {
           company_commission: compComm,
           dividend_to_members: divMembers,
           bid_payable: bidPayable,
-          bp_adjustments: 0,
+          bp_adjustments: bpAdjusted,
+          less_advance: lessAdvance,
           balance_amount: balanceAmt,
           paid_amount: paidAmt,
           payment_date: dateStr(prPaid.date) || '',
         };
       }
 
-      const totalExpected = round2(list.reduce((s, i) => s + (parseFloat(i.payable_amount) || 0), 0));
+      const totalExpected = round2(list.reduce((s, i) => s + payableOf(i), 0));
       const agentName = (e.collection_agent && e.collection_agent.name) || (e.business_agent && e.business_agent.name) || '';
       const tkMeta = ticketMetaById.get(e.id) || {};
 
@@ -2029,13 +2134,13 @@ class ReportService {
         no_of_installments: g.no_of_installments,
         commence_date: dateStr(g.commencement_date || g.chit_start_date),
         closing_date: dateStr(g.term_date || g.chit_end_date),
-        ledger_balance: round2(Math.max(0, (parseFloat(g.chit_amount) || 0) - paidAmount)),
+        ledger_balance: round2(Math.max(0, (parseFloat(g.chit_amount) || 0) * ratio - paidAmount)),
         pso_ca_number: `${g.pso_number || '0'}-${g.chit_agreement_number || '0'}`,
         enrol_date: dateStr(e.enrollment_date),
-        last_paid_date: enPayments.length ? dateStr(enPayments[enPayments.length - 1].payment_date) : null,
+        last_paid_date: enPayments.length ? dateStr(enPayments[enPayments.length - 1].row.payment_date) : null,
         paid_upto: paidCount,
         position: won.has(`${e.group_id}:${e.group_position_number}`) ? 'PS' : 'NPS',
-        to_be_paid: totalExpected || round2(g.chit_amount),
+        to_be_paid: totalExpected || round2((parseFloat(g.chit_amount) || 0) * ratio),
         paid: paidAmount,
         balance_due: pendingAmount,
         rep_by: member.rep_by_first_name || '',
@@ -2043,7 +2148,7 @@ class ReportService {
         group_status: GROUP_STATUS[Number(g.chits_group_status)] || 'Running',
         chit_value: round2(g.chit_amount),
         duration_months: g.no_of_installments,
-        monthly_due: monthlyRef ? round2(monthlyRef.payable_amount) : 0,
+        monthly_due: monthlyRef ? payableOf(monthlyRef) : 0,
         won_status: won.has(`${e.group_id}:${e.group_position_number}`) ? 'Won' : 'Not Won',
         installments_due: due.length,
         installments_paid: paidCount,
@@ -2064,7 +2169,7 @@ class ReportService {
 
     const labelOf = new Map(chosen.map((e) => [e.id, `${e.group.group_name} / #${e.group_position_number}`]));
     const instInfo = new Map(installments.map((i) => [i.id, { no: i.installment_no, enrollment_id: i.enrollment_id }]));
-    const receipts = payments.map((p) => {
+    const receipts = memberPayments.map(({ row: p, received, penalty: penaltyPaid }) => {
       const info = instInfo.get(p.chits_installment_id) || {};
       return {
         id: p.id,
@@ -2074,7 +2179,7 @@ class ReportService {
         installment_no: info.no ?? null,
         mode: MODE[Number(p.payment_mode)] || 'Other',
         source: p.collection_agent_amount_id ? 'Agent' : 'Office',
-        paid_amount: round2((parseFloat(p.received_amount) || 0) + (parseFloat(p.penalty_paid) || 0)),
+        paid_amount: round2(received + penaltyPaid),
       };
     });
 

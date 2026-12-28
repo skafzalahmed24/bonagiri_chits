@@ -104,6 +104,17 @@ async function applyToDues(req, res) {
   }
 }
 
+// Bid Payment "Adjust against dues" (sheet row 129).
+async function adjustDues(req, res) {
+  try {
+    const companyId = await adminService.resolveCompanyIdForAuth(req.user);
+    const result = await prizePaymentService.adjustDues({ ...req.body, companyId, user: req.user });
+    return successResponse(res, statusCodes.OK, 'Adjusted against the dues', result);
+  } catch (error) {
+    return res.status(statusCodes.BAD_REQUEST).json({ status: 0, message: error.message, code: error.code });
+  }
+}
+
 async function advanceToDues(req, res) {
   try {
     const companyId = await adminService.resolveCompanyIdForAuth(req.user);
@@ -146,6 +157,7 @@ module.exports = {
   deletePayment,
   payableList,
   applyToDues,
+  adjustDues,
   advanceToDues,
   reverseAdjustment
 };

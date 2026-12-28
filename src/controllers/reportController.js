@@ -90,8 +90,12 @@ exports.getAgentFloatReport = async (req, res) => {
 
 exports.getOutstandingReport = async (req, res) => {
   try {
+    // Sheet row 136: a report date in the future would add instalments that are not due yet, so it stops at today
+    // (the business date). Only here: other callers of the service pass their own cut-off date.
+    const today = new Date(await require('../services/systemSettingsService').getBusinessDate()).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+    const asked = req.body.as_on_date ? String(req.body.as_on_date).slice(0, 10) : null;
     const params = {
-      as_on_date: req.body.as_on_date,
+      as_on_date: asked && asked > today ? today : req.body.as_on_date,
       group_by: req.body.group_by,
       group_id: req.body.group_id,
       agent_id: req.body.agent_id,

@@ -7631,7 +7631,7 @@ const getDashboardSummaryService = async (res, companyId) => {
 
     // 3. commission_earned & dividend_distributed & self_transfer & borrow
     const commissionEarned = await Auction.sum('company_commission', { where: { company_id: companyId } });
-    const dividendDistributed = await Auction.sum('dividend_payable', { where: { company_id: companyId } });
+    const dividendDistributed = await Auction.sum('dividend_payable', { where: { company_id: companyId, ...(await openAuctionsOnly(companyId)) } });
     const selfTransferTotal = await SelfTransfer.sum('amount', { where: { company_id: companyId } }) || 0;
 
     const totalBorrowed = await BorrowRepay.sum('amount', { where: { company_id: companyId, type: 'BORROW' } }) || 0;
@@ -7651,6 +7651,13 @@ const getDashboardSummaryService = async (res, companyId) => {
       attributes: ['group_name', 'auction_date'],
       limit: 10,
       order: [['auction_date', 'ASC']]
+    });
+
+    // "View all" on the Upcoming Auctions card: every auction from today on, not only the next 7 days (sheet row 124).
+    const allUpcomingAuctions = await ChitsGroup.findAll({
+      where: { company_id: companyId, auction_date: { [Op.gte]: today.toISOString().split('T')[0] }, is_deleted_status: 0, chits_group_status: { [Op.ne]: 2 } },
+      attributes: ['id', 'group_name', 'auction_date', 'chit_amount'],
+      order: [['auction_date', 'ASC'], ['group_name', 'ASC']]
     });
 
     const installmentsDueThisWeek = await ChitsInstallment.count({
@@ -7829,6 +7836,7 @@ const getDashboardSummaryService = async (res, companyId) => {
       },
       alerts: {
         upcoming_auctions: upcomingAuctions.map(g => ({ group_name: g.group_name, auction_date: g.auction_date })),
+        upcoming_auctions_all: allUpcomingAuctions.map(g => ({ group_id: g.id, group_name: g.group_name, auction_date: g.auction_date, chit_amount: parseFloat(g.chit_amount || 0) })),
         installments_due_this_week: installmentsDueThisWeek || 0,
         defaulters_count: defaulterMembers.size,
         birthdays_this_month: birthdayList
@@ -8179,6 +8187,13 @@ const getCommissionEarnedDetailsService = async (res, companyId, query = {}) => 
   }
 };
 
+// Dividend Distributed counts open auctions only: a fixed chit has no auction dividend (sheet row 120). The dashboard
+// card and the detail page both use this, so their totals always agree.
+const openAuctionsOnly = async (companyId) => {
+  const fixed = await ChitsGroup.findAll({ where: { company_id: companyId, scheme_configuration_id: { [Op.ne]: null } }, attributes: ['id'], raw: true });
+  return fixed.length ? { [Op.and]: [{ group_id: { [Op.notIn]: fixed.map((g) => g.id) } }] } : {};
+};
+
 const getDividendDistributedDetailsService = async (res, companyId, query = {}) => {
   try {
     const { from_date, to_date, month, year, search, group_id, min, max } = query;
@@ -8187,7 +8202,8 @@ const getDividendDistributedDetailsService = async (res, companyId, query = {}) 
 
     const whereClause = {
       company_id: companyId,
-      ...(group_id ? { group_id } : {})
+      ...(group_id ? { group_id } : {}),
+      ...(await openAuctionsOnly(companyId))
     };
 
     const dateRange = safeDateRange(from_date, to_date);

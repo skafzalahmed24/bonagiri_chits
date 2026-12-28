@@ -94,6 +94,18 @@ async function getAuctionProgress({ companyId, groupId, search }) {
       ? totalMonths
       : Math.min(totalMonths, Math.max(1, (tY - sY) * 12 + (tM - sM) + (tD >= sD ? 1 : 0)));
 
+    // Months whose auction date has arrived (every month once the group is Completed), and the auctions of
+    // those months still waiting for an entry (sheet row 131: "5/5 months, 1 auction entry pending").
+    let monthsCompleted = totalMonths;
+    if (status !== 2) {
+      monthsCompleted = 0;
+      for (let n = 1; n <= totalMonths; n += 1) {
+        const due = scheduledDate(g, n);
+        if (due && due <= today) monthsCompleted += 1;
+      }
+    }
+    const pendingNumbers = status === 2 ? owed.filter((n) => !recorded.has(n)) : missingNumbers;
+
     // A Completed group drops off once every auction is recorded.
     if (status === 2 && remaining === 0) continue;
 
@@ -104,6 +116,10 @@ async function getAuctionProgress({ companyId, groupId, search }) {
       chit_end_date: toDateStr(g.chit_end_date) || lastInstalmentDate(start, totalMonths, g.due_date_number_count),
       group_status: status === 2 ? 'completed' : 'running',
       months_running: monthsRunning,
+      total_months: totalMonths,
+      completed_months: monthsCompleted,
+      pending_entries: pendingNumbers.length,
+      pending_entry_numbers: pendingNumbers,
       expected_auctions: expected,
       missing_auctions: missing,
       missing_auction_numbers: missingNumbers,
