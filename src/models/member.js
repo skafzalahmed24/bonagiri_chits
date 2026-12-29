@@ -136,6 +136,11 @@ module.exports = (sequelize, DataTypes) => {
       defaultValue: false,
       allowNull: false
     },
+    // When the member was verified (sheet row 123). NULL for members verified before 29 December 2026.
+    verified_at: {
+      type: DataTypes.DATE,
+      allowNull: true
+    },
     verification_otp: {
       type: DataTypes.STRING,
       allowNull: true

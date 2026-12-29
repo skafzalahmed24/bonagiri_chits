@@ -3,7 +3,7 @@ const { ChitsInstallment, Enrollment, ChitsGroup, sequelize } = require('../mode
 const { Op } = require('sequelize');
 const fcmService = require('../services/fcmService');
 const SystemSettingsService = require('../services/systemSettingsService');
-const { dailyPenaltyFor } = require('./penalty');
+const { penaltyIncrement } = require('./penalty');
 const { getGroupCompanySeats } = require('./schemeHelpers');
 const { isTicketPrized, holderMembersOf } = require('./jointHolders');
 
@@ -139,9 +139,9 @@ const calculateDailyPenalties = async () => {
         }
         const isWinner = winnerCache[cacheKey];
 
-        const rate = dailyPenaltyFor(group, isWinner, unpaidAmount);
-        const newOverdueCount = (installment.over_due_days_count || 0) + days;
-        const newPenaltyAmount = parseFloat(installment.penalty_amount || 0) + (days * rate);
+        const daysCharged = installment.over_due_days_count || 0;
+        const newOverdueCount = daysCharged + days;
+        const newPenaltyAmount = parseFloat(installment.penalty_amount || 0) + penaltyIncrement(group, isWinner, unpaidAmount, daysCharged, days);
 
         await installment.update({
           over_due_days_count: newOverdueCount,

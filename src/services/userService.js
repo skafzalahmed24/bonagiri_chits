@@ -12,6 +12,7 @@ const {
 const { Op } = require('sequelize');
 const { memberTicketsInGroup, ticketWin, holderNamesByEnrollment } = require('../utils/jointHolders');
 const { generateReceiptNumber } = require('../utils/receiptGenerator');
+const { penaltyBreakdown, daysLate } = require('../utils/penalty');
 const { getSchemeWinningAmount, getSchemeOriginalAmount, dividendMonthOf, lastInstalmentDate, getGroupCompanySeats, extractCompanySeats } = require('../utils/schemeHelpers');
 
 // ---- Joint enrollment: a member's tickets are the ones they hold as main holder
@@ -51,19 +52,19 @@ const isTicketHolder = async (enrollment, memberId) => {
 };
 
 /**
- * Format penalty display text showing breakdown: Penalty ₹[dailyRate] * [days] = ₹[totalPenalty]
+ * Penalty text shown to members and agents. "₹10 * 74 days = ₹740" is used only when that is the sum really charged
+ * (due x % / 30 a day, `basis` = { group, due }). A penalty of several instalments, a late-joining charge or a part
+ * payment has no daily rate, so then only the amount and the days late are told.
  */
-const formatPenaltyCalculationText = (penaltyAmount, days = 0) => {
+const formatPenaltyCalculationText = (penaltyAmount, days = 0, basis = null) => {
     const pen = parseFloat(penaltyAmount) || 0;
     if (pen <= 0) return null;
+    const shown = parseFloat(pen.toFixed(2));
     const d = parseInt(days, 10) || 0;
-    if (d > 1) {
-        const dailyRate = parseFloat((pen / d).toFixed(2));
-        return `₹${dailyRate} * ${d} days = ₹${parseFloat(pen.toFixed(2))}`;
-    } else if (d === 1) {
-        return `₹${parseFloat(pen.toFixed(2))} * 1 day = ₹${parseFloat(pen.toFixed(2))}`;
-    }
-    return `₹${parseFloat(pen.toFixed(2))}`;
+    if (d <= 0) return `₹${shown}`;
+    const s = d === 1 ? '' : 's';
+    const daily = basis && basis.group ? penaltyBreakdown(basis.group, basis.due, d, pen).daily : 0;
+    return daily > 0 ? `₹${daily} * ${d} day${s} = ₹${shown}` : `₹${shown} (${d} day${s} late)`;
 };
 
 /**
@@ -254,6 +255,35 @@ const calculateEffectiveInstallmentPayable = (inst, enrollment, group = null, au
     return effectivePayable;
 };
 
+/**
+ * The first instalment of a ticket on which this member still owes money, with their share of its amount. A part-paid
+ * instalment counts as still owed; on a joint ticket each holder has their own next instalment.
+ */
+const nextInstalmentFor = async (enrollmentId, memberId) => {
+    const ticket = await Enrollment.findByPk(enrollmentId, {
+        include: [
+            { model: ChitsGroup, as: 'group' },
+            { model: Member, as: 'subscriber' },
+            { model: EnrollmentJointHolder, as: 'joint_holders', required: false, where: { removed_on: null }, include: [{ model: Member, as: 'member' }] }
+        ]
+    });
+    const installments = await ChitsInstallment.findAll({ where: { enrollment_id: enrollmentId }, order: [['installment_no', 'ASC']] });
+    const payments = await CustomerPayment.findAll({
+        where: { chits_installment_id: { [Op.in]: installments.map((i) => i.id) }, payment_status: { [Op.in]: [0, 1] } },
+        include: [{ model: CollectionAgentAmount, as: 'collection_submission' }]
+    });
+    const holders = getEnrollmentHolders(ticket);
+    for (const inst of installments) {
+        const paid = payments.filter((p) => p.chits_installment_id === inst.id);
+        const mine = getHolderInstallmentDues(inst, ticket, holders, paid).find((d) => Number(d.holder.member_id) === Number(memberId));
+        if (mine ? mine.pending > 0.009 : !paid.length) {
+            const share = mine ? mine.holder.shareRatio : 1;
+            return { installment: inst, payable: parseFloat(((parseFloat(inst.payable_amount) || 0) * share).toFixed(2)), share };
+        }
+    }
+    return { installment: null, payable: 0, share: 1 };
+};
+
 const toDateOnlyStr = (val) => {
     if (!val) return null;
     if (val instanceof Date) {
@@ -311,15 +341,7 @@ const getHomeRecordService = async (res, userPayload, reqSubscriberId = null) =>
         const group = enrollment.group;
 
         // 3. Fetch the exact NEXT UPCOMING installment (Not Paid yet)
-        const upcomingInstallment = await ChitsInstallment.findOne({
-            where: {
-                enrollment_id: enrollment.id,
-                id: {
-                    [Op.notIn]: sequelize.literal(`(SELECT "chits_installment_id" FROM "customer_payments" WHERE "payment_status" IN (0, 1) AND "chits_installment_id" IS NOT NULL)`)
-                }
-            },
-            order: [['installment_no', 'ASC']]
-        });
+        const { installment: upcomingInstallment, payable: upcomingPayable, share } = await nextInstalmentFor(enrollment.id, subscriber_id);
 
         // 4. Dynamic payload for upcoming auctions (matching logic from getBidsService type=2)
         const upcoming_auction = [];
@@ -425,9 +447,9 @@ const getHomeRecordService = async (res, userPayload, reqSubscriberId = null) =>
 
         const singleChitAmount = group ? (parseFloat(group.chit_amount) || 0) : 0;
         const totalMonths = group ? (parseInt(group.no_of_installments, 10) || 0) : 0;
-        const monthlyInstAmt = (upcomingInstallment && parseFloat(upcomingInstallment.payable_amount) > 0)
-            ? parseFloat(upcomingInstallment.payable_amount)
-            : (group ? (parseFloat(group.installment_amount) || (totalMonths > 0 ? singleChitAmount / totalMonths : 0)) : 0);
+        const monthlyInstAmt = (upcomingInstallment && upcomingPayable > 0)
+            ? upcomingPayable
+            : (group ? (parseFloat(group.installment_amount) || (totalMonths > 0 ? singleChitAmount / totalMonths : 0)) * share : 0);
         const resolvedAuctionType = resolveChitGroupAuctionType(group);
         const runningStatusLabel = group ? (Number(group.chits_group_status) === 1 ? 'Active chit' : (Number(group.chits_group_status) === 2 ? 'Completed' : 'Upcoming')) : 'Upcoming';
 
@@ -444,7 +466,7 @@ const getHomeRecordService = async (res, userPayload, reqSubscriberId = null) =>
             upcoming_instalment_id: upcomingInstallment ? upcomingInstallment.id : null,
             enrollment_id: enrollment.id,
             next_due_date: upcomingInstallment ? upcomingInstallment.due_date : null,
-            payable_amount: upcomingInstallment ? (parseFloat(upcomingInstallment.payable_amount) || 0) : 0,
+            payable_amount: upcomingPayable,
             monthly_installment_amount: parseFloat(monthlyInstAmt.toFixed(2)),
             installment_amount: parseFloat(monthlyInstAmt.toFixed(2)),
             ...(upcomingInstallment && {
@@ -500,15 +522,9 @@ const getAllHomeRecordsService = async (res, userPayload, type = 0, min = 0, max
             });
         }
 
-        const uniqueGroupIds = new Set();
-        const uniqueEnrollments = enrollments.filter(e => {
-            if (uniqueGroupIds.has(e.group_id)) return false;
-            uniqueGroupIds.add(e.group_id);
-            return true;
-        });
-
-        const coHolders = await coHolderNames(uniqueEnrollments.map((e) => e.id), subscriber_id);
-        const resolvedData = await Promise.all(uniqueEnrollments.map(async (enrollment) => {
+        // One card per ticket: a member with two tickets in one group has two different dues.
+        const coHolders = await coHolderNames(enrollments.map((e) => e.id), subscriber_id);
+        const resolvedData = await Promise.all(enrollments.map(async (enrollment) => {
             const group = enrollment.group;
 
             let schemeType = null;
@@ -519,15 +535,7 @@ const getAllHomeRecordsService = async (res, userPayload, type = 0, min = 0, max
                 if (scheme) schemeType = scheme.scheme_type;
             }
 
-            const upcomingInstallment = await ChitsInstallment.findOne({
-                where: {
-                    enrollment_id: enrollment.id,
-                    id: {
-                        [Op.notIn]: sequelize.literal(`(SELECT "chits_installment_id" FROM "customer_payments" WHERE "payment_status" IN (0, 1) AND "chits_installment_id" IS NOT NULL)`)
-                    }
-                },
-                order: [['installment_no', 'ASC']]
-            });
+            const { installment: upcomingInstallment, payable: upcomingPayable, share } = await nextInstalmentFor(enrollment.id, subscriber_id);
 
             const occupiedCount = await Enrollment.count({
                 where: { group_id: enrollment.group_id, delete_status: 0 }
@@ -535,9 +543,9 @@ const getAllHomeRecordsService = async (res, userPayload, type = 0, min = 0, max
 
             const singleChitAmount = group ? (parseFloat(group.chit_amount) || 0) : 0;
             const totalMonths = group ? (parseInt(group.no_of_installments, 10) || 0) : 0;
-            const monthlyInstAmt = (upcomingInstallment && parseFloat(upcomingInstallment.payable_amount) > 0)
-                ? parseFloat(upcomingInstallment.payable_amount)
-                : (group ? (parseFloat(group.installment_amount) || (totalMonths > 0 ? singleChitAmount / totalMonths : 0)) : 0);
+            const monthlyInstAmt = (upcomingInstallment && upcomingPayable > 0)
+                ? upcomingPayable
+                : (group ? (parseFloat(group.installment_amount) || (totalMonths > 0 ? singleChitAmount / totalMonths : 0)) * share : 0);
 
             let completedInstallmentsCount = 0;
             if (group && Number(group.chits_group_status) === 2) {
@@ -583,8 +591,9 @@ const getAllHomeRecordsService = async (res, userPayload, type = 0, min = 0, max
                 positions_occupied_count: occupiedCount,
                 upcoming_instalment_id: upcomingInstallment ? upcomingInstallment.id : null,
                 enrollment_id: enrollment.id,
+                ticket_number: enrollment.group_position_number,
                 next_due_date: upcomingInstallment ? upcomingInstallment.due_date : null,
-                payable_amount: upcomingInstallment ? (parseFloat(upcomingInstallment.payable_amount) || 0) : 0,
+                payable_amount: upcomingPayable,
                 monthly_installment_amount: parseFloat(monthlyInstAmt.toFixed(2)),
                 installment_amount: parseFloat(monthlyInstAmt.toFixed(2)),
                 payment_state: upcomingInstallment ? 'unpaid' : 'paid',
@@ -791,6 +800,14 @@ const getPendingPaymentsService = async (res, userPayload, bodySubscriberId, min
                     model: ChitsGroup,
                     as: 'group',
                     where: { is_deleted_status: 0 }
+                },
+                { model: Member, as: 'subscriber' },
+                {
+                    model: EnrollmentJointHolder,
+                    as: 'joint_holders',
+                    required: false,
+                    where: { removed_on: null },
+                    include: [{ model: Member, as: 'member' }]
                 }
             ]
         });
@@ -826,14 +843,10 @@ const getPendingPaymentsService = async (res, userPayload, bodySubscriberId, min
             groupCountMap[ge.group_id] = parseInt(ge.get('total_count'), 10) || 20;
         });
 
-        // Fetch all unpaid installments for these enrollments (no due_date filter yet)
+        // Every instalment of these tickets; the ones with nothing left to pay are dropped further down, so a
+        // part-paid instalment stays in the list with its balance.
         const allUnpaidInstallments = await ChitsInstallment.findAll({
-            where: {
-                enrollment_id: { [Op.in]: enrollmentIds },
-                id: {
-                    [Op.notIn]: sequelize.literal(`(SELECT "chits_installment_id" FROM "customer_payments" WHERE "payment_status" IN (0, 1) AND "chits_installment_id" IS NOT NULL)`)
-                }
-            },
+            where: { enrollment_id: { [Op.in]: enrollmentIds } },
             include: [
                 {
                     model: Enrollment,
@@ -852,13 +865,14 @@ const getPendingPaymentsService = async (res, userPayload, bodySubscriberId, min
         // Filter in-memory based on simulated time relative to each group
         const payments = await CustomerPayment.findAll({
             where: { chits_installment_id: { [Op.in]: allUnpaidInstallments.map((i) => i.id) }, payment_status: { [Op.in]: [0, 1] } },
-            attributes: ['chits_installment_id', 'penalty_paid']
+            include: [{ model: CollectionAgentAmount, as: 'collection_submission' }]
         });
-        const penaltyPaidByInstallment = {};
+        const paymentsByInstallment = {};
         payments.forEach((p) => {
             const k = p.chits_installment_id;
-            penaltyPaidByInstallment[k] = (penaltyPaidByInstallment[k] || 0) + (parseFloat(p.penalty_paid) || 0);
+            (paymentsByInstallment[k] = paymentsByInstallment[k] || []).push(p);
         });
+        const enrollmentById = new Map(enrollments.map((e) => [e.id, e]));
 
         const unpaidInstallments = allUnpaidInstallments.filter(inst => {
             const group = inst.enrollment?.group;
@@ -929,18 +943,33 @@ const getPendingPaymentsService = async (res, userPayload, bodySubscriberId, min
             }
 
             const netPayable = Math.max(0, originalAmount - profitAmount);
-            const dueAmount = parseFloat((netPayable > 0 ? netPayable : (parseFloat(installment.payable_amount) || originalAmount)).toFixed(2));
-            const grossAmount = parseFloat(originalAmount.toFixed(2));
+            const ticketPayable = parseFloat((netPayable > 0 ? netPayable : (parseFloat(installment.payable_amount) || originalAmount)).toFixed(2));
 
-            const overDueDaysCount = installment.over_due_days_count || 0;
+            // What THIS member still owes on it: their share of a joint ticket, less what they paid (same rule as chit details).
+            const ticket = enrollmentById.get(installment.enrollment_id);
+            const holders = getEnrollmentHolders(ticket);
+            const isJointTicket = holders.length > 1;
+            const paid = paymentsByInstallment[installment.id] || [];
+            const dues = getHolderInstallmentDues(installment, ticket, holders, paid, globalSimulatedNow, ticketPayable);
+            const mine = dues.find((d) => Number(d.holder.member_id) === Number(subscriber_id));
+            const share = isJointTicket && mine ? mine.holder.shareRatio : 1;
+            const received = mine ? mine.received : paid.reduce((s, p) => s + (parseFloat(p.received_amount) || 0), 0);
+            const dueAmount = parseFloat(Math.max(0, ticketPayable * share - received).toFixed(2));
+            const grossAmount = parseFloat((originalAmount * share).toFixed(2));
+
+            const penaltyAmount = parseFloat((isJointTicket && mine
+                ? mine.penalty
+                : Math.max(0, (parseFloat(installment.penalty_amount) || 0) - paid.reduce((s, p) => s + (parseFloat(p.penalty_paid) || 0), 0))).toFixed(2));
+            if (dueAmount <= 0 && penaltyAmount <= 0) return null;
+
+            const overDueDaysCount = installment.over_due_days_count > 0 ? daysLate(installment, globalSimulatedNow, dueAmount > 0.005) : 0;
             const isOverdue = overDueDaysCount > 0;
             if (isOverdue) {
                 overduePaymentsCount++;
             }
 
-            const penaltyAmount = Math.max(0, (parseFloat(installment.penalty_amount) || 0) - (penaltyPaidByInstallment[installment.id] || 0));
             const penaltyText = penaltyAmount > 0
-                ? formatPenaltyCalculationText(penaltyAmount, overDueDaysCount)
+                ? formatPenaltyCalculationText(penaltyAmount, overDueDaysCount, { group, due: dueAmount })
                 : null;
 
             const finalPayableAmount = parseFloat((dueAmount + penaltyAmount).toFixed(2));
@@ -958,9 +987,11 @@ const getPendingPaymentsService = async (res, userPayload, bodySubscriberId, min
                 penalty_text: penaltyText,
                 final_payable_amount: finalPayableAmount,
                 is_overdue: isOverdue,
-                payment_state: 'unpaid'
+                payment_state: 'unpaid',
+                paid_amount: parseFloat(received.toFixed(2)),
+                ticket_number: ticket ? ticket.group_position_number : null
             };
-        });
+        }).filter(Boolean);
 
         const offset = parseInt(min, 10) || 0;
         const limit = parseInt(max, 10) || 10;
@@ -1739,7 +1770,7 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                     : 0;
 
                 const penaltyText = myDue.penalty > 0
-                    ? formatPenaltyCalculationText(myDue.penalty, overDueDaysCount)
+                    ? formatPenaltyCalculationText(myDue.penalty, overDueDaysCount, { group, due: myDue.pending })
                     : null;
 
                 const days_left = !myDue.isOverdue ? Math.max(0, Math.ceil((dueDate.getTime() - simulatedNow.getTime()) / (1000 * 60 * 60 * 24))) : 0;
@@ -2138,7 +2169,7 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                 let overDueDaysCount = 0;
                 if (geInstallment) {
                     rawPenaltyAmount = parseFloat(geInstallment.penalty_amount) || 0;
-                    overDueDaysCount = geInstallment.over_due_days_count || 0;
+                    if (geInstallment.over_due_days_count > 0) overDueDaysCount = daysLate(geInstallment, simulatedNow || new Date(), ticketPending > 0.005);
                     if (overDueDaysCount === 0 && geInstallment.due_date) {
                         const dueDate = new Date(geInstallment.due_date);
                         dueDate.setHours(0, 0, 0, 0);
@@ -2156,13 +2187,13 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                 let ticketPenaltyText = null;
                 if (ticketRemainingPenalty > 0) {
                     ticketPenaltyAmount = ticketRemainingPenalty;
-                    ticketPenaltyText = formatPenaltyCalculationText(ticketRemainingPenalty, overDueDaysCount);
+                    ticketPenaltyText = formatPenaltyCalculationText(ticketRemainingPenalty, overDueDaysCount, { group, due: ticketPending });
                 } else if (ticketPenaltyPaid > 0) {
                     ticketPenaltyAmount = ticketPenaltyPaid;
-                    ticketPenaltyText = formatPenaltyCalculationText(ticketPenaltyPaid, overDueDaysCount);
+                    ticketPenaltyText = `₹${parseFloat(ticketPenaltyPaid.toFixed(2))} paid`;
                 } else if (rawPenaltyAmount > 0) {
                     ticketPenaltyAmount = rawPenaltyAmount;
-                    ticketPenaltyText = formatPenaltyCalculationText(rawPenaltyAmount, overDueDaysCount);
+                    ticketPenaltyText = formatPenaltyCalculationText(rawPenaltyAmount, overDueDaysCount, { group, due: ticketPending });
                 }
                 const ticketTotalAmount = parseFloat((ticketPending + ticketRemainingPenalty).toFixed(2));
 
@@ -2290,7 +2321,7 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                         brought_forward_status: hBroadForward > 0,
                         penalty_amount: parseFloat(hPenalty.toFixed(2)),
                         penalty_paid: parseFloat(hPenaltyPaid.toFixed(2)),
-                        penalty_text: hPenalty > 0 ? formatPenaltyCalculationText(hPenalty, overDueDaysCount) : (hPenaltyPaid > 0 ? formatPenaltyCalculationText(hPenaltyPaid, overDueDaysCount) : null),
+                        penalty_text: hPenalty > 0 ? formatPenaltyCalculationText(hPenalty, overDueDaysCount, { group, due: hPending }) : (hPenaltyPaid > 0 ? `₹${parseFloat(hPenaltyPaid.toFixed(2))} paid` : null),
                         total_amount: parseFloat(hTotal.toFixed(2)),
                         display_label: `${h.name} ${hCode}`
                     };
@@ -2362,7 +2393,7 @@ const getChitDetailsService = async (res, userPayload, group_id, auction_type = 
                     brought_forward_status: (holderInfo.isJoint ? shareBroadForward : ticketBroadForward) > 0,
                     penalty_amount: holderInfo.isJoint ? sharePenalty : parseFloat(ticketPenaltyAmount.toFixed(2)),
                     penalty_paid: holderInfo.isJoint ? sharePenaltyPaid : parseFloat(ticketPenaltyPaid.toFixed(2)),
-                    penalty_text: sharePenalty > 0 ? formatPenaltyCalculationText(sharePenalty, overDueDaysCount) : (sharePenaltyPaid > 0 ? formatPenaltyCalculationText(sharePenaltyPaid, overDueDaysCount) : ticketPenaltyText),
+                    penalty_text: sharePenalty > 0 ? formatPenaltyCalculationText(sharePenalty, overDueDaysCount, { group, due: sharePending }) : (sharePenaltyPaid > 0 ? `₹${parseFloat(sharePenaltyPaid.toFixed(2))} paid` : ticketPenaltyText),
                     total_amount: holderInfo.isJoint ? shareTotalAmount : parseFloat(ticketTotalAmount.toFixed(2)),
                     total_amount_formatted_label: '',
 
@@ -2991,6 +3022,13 @@ const getTotalPendingCollectionService = async (res, collection_agent_id, min, m
                     as: 'group',
                     where: { is_deleted_status: 0 },
                     required: true
+                },
+                {
+                    model: EnrollmentJointHolder,
+                    as: 'joint_holders',
+                    required: false,
+                    where: { removed_on: null },
+                    include: [{ model: Member, as: 'member' }]
                 }
             ]
         });
@@ -3072,7 +3110,8 @@ const getTotalPendingCollectionService = async (res, collection_agent_id, min, m
             where: {
                 chits_installment_id: { [Op.in]: installmentIds },
                 payment_status: { [Op.in]: [0, 1] }
-            }
+            },
+            include: [{ model: CollectionAgentAmount, as: 'collection_submission' }]
         });
 
         // Group by group_id and member
@@ -3085,7 +3124,6 @@ const getTotalPendingCollectionService = async (res, collection_agent_id, min, m
             if (!e || !e.group || !e.subscriber) return;
 
             const group = e.group;
-            const subscriber = e.subscriber;
             const grpAuctions = groupAuctionsMap[group.id] || [];
 
             let currentMonthCount = 1;
@@ -3104,10 +3142,10 @@ const getTotalPendingCollectionService = async (res, collection_agent_id, min, m
 
             const effectiveInstPayable = calculateEffectiveInstallmentPayable(inst, e, group, grpAuctions);
             const relatedPayments = payments.filter(p => p.chits_installment_id === inst.id);
-            const paid = relatedPayments.reduce((sum, p) => sum + (parseFloat(p.received_amount) || 0), 0);
-            const pending = Math.max(0, effectiveInstPayable - paid);
-
-            if (pending <= 0) return;
+            // Each holder of a joint ticket owes their own share (same split as the group dashboard and Collect).
+            const owed = getHolderInstallmentDues(inst, e, getEnrollmentHolders(e), relatedPayments, null, effectiveInstPayable)
+                .filter((d) => d.pending > 0);
+            if (!owed.length) return;
 
             if (!groupMap[group.id]) {
                 groupMap[group.id] = {
@@ -3123,29 +3161,32 @@ const getTotalPendingCollectionService = async (res, collection_agent_id, min, m
                 };
             }
 
-            if (!groupMap[group.id].membersMap[subscriber.id]) {
-                groupMap[group.id].membersMap[subscriber.id] = {
-                    id: subscriber.id,
-                    name: subscriber.name || 'Unknown',
-                    member_id: subscriber.member_id || `#${subscriber.id}`,
-                    profile_image: subscriber.upload_image || null,
-                    mobile_number: subscriber.mobile_number || null,
-                    gender: subscriber.gender || null,
-                    pending_amount: 0.00,
-                    collected_amount: 0.00,
-                    penalty_amount: 0.00,
-                    total_amount: 0.00
-                };
-            }
+            owed.forEach(({ holder, pending }) => {
+                const subscriber = holder.member;
+                if (!groupMap[group.id].membersMap[subscriber.id]) {
+                    groupMap[group.id].membersMap[subscriber.id] = {
+                        id: subscriber.id,
+                        name: subscriber.name || 'Unknown',
+                        member_id: subscriber.member_id || `#${subscriber.id}`,
+                        profile_image: subscriber.upload_image || null,
+                        mobile_number: subscriber.mobile_number || null,
+                        gender: subscriber.gender || null,
+                        pending_amount: 0.00,
+                        collected_amount: 0.00,
+                        penalty_amount: 0.00,
+                        total_amount: 0.00
+                    };
+                }
 
-            const memberPending = parseFloat(((groupMap[group.id].membersMap[subscriber.id].pending_amount || 0) + pending).toFixed(2));
-            groupMap[group.id].membersMap[subscriber.id].pending_amount = memberPending;
-            groupMap[group.id].membersMap[subscriber.id].total_amount = memberPending;
+                const memberPending = parseFloat(((groupMap[group.id].membersMap[subscriber.id].pending_amount || 0) + pending).toFixed(2));
+                groupMap[group.id].membersMap[subscriber.id].pending_amount = memberPending;
+                groupMap[group.id].membersMap[subscriber.id].total_amount = memberPending;
 
-            groupMap[group.id].pending_amount = parseFloat(((groupMap[group.id].pending_amount || 0) + pending).toFixed(2));
-            groupMap[group.id].total_amount = groupMap[group.id].pending_amount;
-            overallPendingAmount = parseFloat((overallPendingAmount + pending).toFixed(2));
-            overallPendingMembersSet.add(subscriber.id);
+                groupMap[group.id].pending_amount = parseFloat(((groupMap[group.id].pending_amount || 0) + pending).toFixed(2));
+                groupMap[group.id].total_amount = groupMap[group.id].pending_amount;
+                overallPendingAmount = parseFloat((overallPendingAmount + pending).toFixed(2));
+                overallPendingMembersSet.add(subscriber.id);
+            });
         });
 
         const allGroupRows = Object.values(groupMap).map(g => {
@@ -4117,6 +4158,18 @@ const getSubmissionsService = async (res, collection_agent_id, type, min, max) =
             include: [{ model: ChitsGroup, as: 'group' }]
         });
 
+        // The receipts each submission made: they tell the chit it paid and whether the office cancelled it later.
+        const receipts = await CustomerPayment.findAll({
+            where: { collection_agent_amount_id: { [Op.in]: submissions.map((s) => s.id) } },
+            attributes: ['id', 'collection_agent_amount_id', 'payment_status', 'reversed_at'],
+            include: [{
+                model: ChitsInstallment, as: 'installment', attributes: ['id', 'enrollment_id'],
+                include: [{ model: Enrollment, as: 'enrollment', attributes: ['id', 'group_id'], include: [{ model: ChitsGroup, as: 'group', attributes: ['id', 'group_name'] }] }]
+            }]
+        });
+        const receiptsOf = {};
+        receipts.forEach((r) => { (receiptsOf[r.collection_agent_amount_id] = receiptsOf[r.collection_agent_amount_id] || []).push(r); });
+
         const months = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
         const formatDate = (date) => {
             if (!date) return '';
@@ -4155,7 +4208,9 @@ const getSubmissionsService = async (res, collection_agent_id, type, min, max) =
             }
 
             const memberEnrollments = enrollments.filter(e => e.subscriber_id === sub.member_id);
-            const groupNames = memberEnrollments.map(e => e.group ? e.group.group_name : '').join(', ');
+            const myReceipts = receiptsOf[sub.id] || [];
+            const paidGroups = myReceipts.map((r) => r.installment?.enrollment?.group?.group_name);
+            const groupNames = [...new Set((paidGroups.filter(Boolean).length ? paidGroups : memberEnrollments.map(e => e.group ? e.group.group_name : '')).filter(Boolean))].join(', ');
 
             const statusStr = getStatusStr(sub.status);
             let status_note = `Submitted on ${formatDate(sub.createdAt)}`;
@@ -4163,6 +4218,14 @@ const getSubmissionsService = async (res, collection_agent_id, type, min, max) =
                 status_note = `Verified on ${formatDate(sub.confirm_date)}`;
             } else if (sub.status === 3 && sub.confirm_date) {
                 status_note = `Rejected on ${formatDate(sub.confirm_date)}`;
+            }
+            // The status itself stays "Verified" (the apps know only Pending / Verified / Rejected); the note tells the truth.
+            const cancelledReceipts = sub.status === 2 ? myReceipts.filter((r) => Number(r.payment_status) === 3) : [];
+            const isCancelled = cancelledReceipts.length > 0 && cancelledReceipts.length === myReceipts.length;
+            if (isCancelled) {
+                status_note = `Cancelled by office on ${formatDate(cancelledReceipts.reduce((d, r) => (r.reversed_at > d ? r.reversed_at : d), cancelledReceipts[0].reversed_at))}`.replace(/ on $/, '');
+            } else if (cancelledReceipts.length) {
+                status_note = 'Partly cancelled by office';
             }
 
             let collection_id_value = sub.id ? `COL${sub.id.substring(0, 8).toUpperCase()}` : 'Unknown';
@@ -4180,6 +4243,7 @@ const getSubmissionsService = async (res, collection_agent_id, type, min, max) =
                 status: statusStr,
                 status_int: sub.status,
                 status_note,
+                is_cancelled: isCancelled,
                 denominations: sub.cash?.denominations || null,
                 transaction_ref: sub.transaction_id || sub.cheque_number || null
             };
@@ -4191,6 +4255,12 @@ const getSubmissionsService = async (res, collection_agent_id, type, min, max) =
         return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');
     }
 };
+
+const REPEAT_SUBMISSION_MS = 20 * 1000;
+/** Same content whatever the key order (a JSONB column gives its keys back in its own order). */
+const sortKeys = (v) => (v && typeof v === 'object' && !Array.isArray(v)
+    ? Object.keys(v).sort().reduce((o, k) => { o[k] = sortKeys(v[k]); return o; }, {})
+    : v);
 
 const submitCollectionPaymentService = async (res, payload, userPayload) => {
     // The collecting agent is the token's user; body.collection_agent_id is ignored (kept in the
@@ -4207,7 +4277,7 @@ const submitCollectionPaymentService = async (res, payload, userPayload) => {
 
     const transaction = await sequelize.transaction();
     try {
-        const { member_id, payment_type, amount, cash, transaction_id, cheque_number, bank_details, other_details } = payload;
+        const { member_id, payment_type, amount, cash, transaction_id, cheque_number, bank_details, other_details, group_id } = payload;
 
         const collection_agent_id = agent.id;
 
@@ -4233,7 +4303,9 @@ const submitCollectionPaymentService = async (res, payload, userPayload) => {
                 ...(await ticketHolderWhere(member_id)),
                 delete_status: 0,
                 collection_agent_id,
-                company_id: agent.company_id
+                company_id: agent.company_id,
+                // The chit the agent opened the member from (web). Without it, all the member's chits with this agent, oldest dues first.
+                ...(group_id ? { group_id } : {})
             },
             include: [
                 { model: ChitsGroup, as: 'group' },
@@ -4253,6 +4325,32 @@ const submitCollectionPaymentService = async (res, payload, userPayload) => {
         if (!enrollments.length) {
             await transaction.rollback();
             return errorResponse(res, statusCodes.NOT_FOUND, 'Member not found in your collections');
+        }
+
+        // One submission at a time per member: two at the same moment would both see the same dues as unpaid.
+        await sequelize.query('SELECT pg_advisory_xact_lock(hashtext(:key))', { replacements: { key: `agent-collection:${member_id}` }, transaction });
+
+        // The same submission sent again within seconds (weak network, double tap, two retries) is one collection:
+        // answer with the one already saved instead of taking the money twice.
+        const recent = await CollectionAgentAmount.findAll({
+            where: { collection_agent_id, member_id, payment_type, status: 0, createdAt: { [Op.gte]: new Date(Date.now() - REPEAT_SUBMISSION_MS) } },
+            include: [],
+            transaction
+        });
+        const same = (a, b) => JSON.stringify(sortKeys(a ?? null)) === JSON.stringify(sortKeys(b ?? null));
+        for (const r of recent) {
+            if (Math.abs((parseFloat(r.received_amount) || 0) - parseFloat(amount)) > 0.004) continue;
+            if ((r.transaction_id || '') !== (transaction_id || '') || (r.cheque_number || '') !== (cheque_number || '')) continue;
+            if (!same(r.cash, cash) || !same(r.bank_details, bank_details) || (r.other_details || '') !== (other_details || '')) continue;
+            const paidTickets = await CustomerPayment.findAll({
+                where: { collection_agent_amount_id: r.id },
+                include: [{ model: ChitsInstallment, as: 'installment', attributes: ['id', 'enrollment_id'] }],
+                transaction
+            });
+            const ticketIds = new Set(enrollments.map((e) => e.id));
+            if (paidTickets.some((p) => p.installment && !ticketIds.has(p.installment.enrollment_id))) continue;
+            await transaction.commit();
+            return successResponse(res, statusCodes.OK, 'Payment submitted successfully', { submission_id: r.id });
         }
 
         // Create CollectionAgentAmount (status 0: Pending)
@@ -4288,7 +4386,8 @@ const submitCollectionPaymentService = async (res, payload, userPayload) => {
                     model: CollectionAgentAmount,
                     as: 'collection_submission'
                 }
-            ]
+            ],
+            transaction
         });
 
         let remaining_amount = parseFloat(amount);
@@ -4348,6 +4447,14 @@ const submitCollectionPaymentService = async (res, payload, userPayload) => {
                     }, { transaction });
                 }
             }
+        }
+
+        // Every instalment to the end of the chit is covered and money is still left: that is a typing mistake
+        // (a rupee is allowed for rounding). Nothing is saved.
+        if (remaining_amount > 1 && installments.length > 0) {
+            await transaction.rollback();
+            const most = parseFloat((parseFloat(amount) - remaining_amount).toFixed(2));
+            return errorResponse(res, statusCodes.BAD_REQUEST, `The amount is more than everything still to be paid on this member's ${group_id ? 'chit' : 'chits'} (₹${most}). Please check the amount.`);
         }
 
         // If there is still excess remaining after all pending dues have been covered, apply to the last installment as advance
@@ -5795,7 +5902,18 @@ const getMemberLedgerService = async (res, reqUser, payload) => {
 
         const groupedData = {};
 
+        // On a joint ticket a receipt paid by another holder belongs to that holder's statement, not to this one.
+        const ticketsInList = [...new Set(payments.map((p) => p.installment.enrollment.id))];
+        const jointRows = ticketsInList.length
+            ? await EnrollmentJointHolder.findAll({ where: { enrollment_id: { [Op.in]: ticketsInList } }, attributes: ['enrollment_id', 'member_id'] })
+            : [];
+        const holderKeys = new Set(jointRows.map((j) => `${j.enrollment_id}:${j.member_id}`));
+
         payments.forEach(payment => {
+            const payerId = payment.collection_submission ? Number(payment.collection_submission.member_id) : (payment.payer_member_id ? Number(payment.payer_member_id) : null);
+            const ticket = payment.installment.enrollment;
+            if (payerId && payerId !== Number(member_id) && (Number(ticket.subscriber_id) === payerId || holderKeys.has(`${ticket.id}:${payerId}`))) return;
+
             const dateObj = new Date(payment.createdAt || payment.payment_date);
             const dateKey = dateObj.toLocaleDateString('en-GB', { day: '2-digit', month: 'short', year: 'numeric' }); // e.g. "23 Jun 2026"
             const timeKey = dateObj.toLocaleTimeString('en-US', { hour: '2-digit', minute: '2-digit', hour12: true }); // e.g. "10:42 AM"
@@ -6115,27 +6233,31 @@ const getBusinessAgentPaidCommissionService = async (res, business_agent_id, min
             is_deleted_status: 0,
             paid_amount: { [Op.gt]: 0 }
         };
+        // By the payout date the office entered; payouts saved without one go by the entry time.
+        const paidOn = (onDate, onEntry) => { historyWhere[Op.or] = [{ paid_date: onDate }, { paid_date: null, createdAt: onEntry }]; };
 
         if (from_date && to_date) {
             const start = new Date(from_date);
             start.setHours(0, 0, 0, 0);
             const end = new Date(to_date);
             end.setHours(23, 59, 59, 999);
-            historyWhere.createdAt = { [Op.between]: [start, end] };
+            paidOn({ [Op.between]: [toDateOnlyStr(from_date), toDateOnlyStr(to_date)] }, { [Op.between]: [start, end] });
         } else if (from_date) {
             const start = new Date(from_date);
             start.setHours(0, 0, 0, 0);
-            historyWhere.createdAt = { [Op.gte]: start };
+            paidOn({ [Op.gte]: toDateOnlyStr(from_date) }, { [Op.gte]: start });
         } else if (to_date) {
             const end = new Date(to_date);
             end.setHours(23, 59, 59, 999);
-            historyWhere.createdAt = { [Op.lte]: end };
+            paidOn({ [Op.lte]: toDateOnlyStr(to_date) }, { [Op.lte]: end });
         }
 
         const histories = await HistoryBusinessAgent.findAll({
             where: historyWhere,
-            order: [['createdAt', 'DESC']]
+            order: [[sequelize.fn('COALESCE', sequelize.col('paid_date'), sequelize.cast(sequelize.col('createdAt'), 'date')), 'DESC'], ['createdAt', 'DESC']]
         });
+        // Payouts have their own codes: 1 Cash, 2 UPI, 3 Bank (the type of the payment account), not those of a receipt.
+        const payoutModeLabel = (mode) => ({ 1: 'Cash', 2: 'UPI', 3: 'Bank' }[Number(mode)] || 'Cash');
 
         const formatDateDMY = (dateInput) => {
             if (!dateInput) return '';
@@ -6182,7 +6304,8 @@ const getBusinessAgentPaidCommissionService = async (res, business_agent_id, min
                 };
             }
 
-            const rawDate = h.createdAt ? new Date(h.createdAt).toISOString().split('T')[0] : '';
+            // The date and mode the office entered on the payout; older payouts have only the entry time.
+            const rawDate = h.paid_date || (h.createdAt ? new Date(h.createdAt).toISOString().split('T')[0] : '');
 
             if (!groupMap[group.id].membersMap[member.id]) {
                 groupMap[group.id].membersMap[member.id] = {
@@ -6194,7 +6317,7 @@ const getBusinessAgentPaidCommissionService = async (res, business_agent_id, min
                     paid_amount: 0,
                     payment_date: rawDate,
                     formatted_date: formatDateDMY(rawDate),
-                    payment_mode_label: 'Cash',
+                    payment_mode_label: payoutModeLabel(h.payment_mode),
                     upload_document: h.upload_document || null
                 };
             }

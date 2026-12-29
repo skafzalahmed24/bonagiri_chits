@@ -30,6 +30,8 @@ const {
 } = require('../models');
 const { getGroupStartDate } = require('./adminService');
 const { Op } = require('sequelize');
+const { commissionEarned, chitValueOf } = require('../utils/commissionEarned');
+const { daysLate } = require('../utils/penalty');
 const { prizedTicketIds, holderNamesByEnrollment, holderDuesByEnrollment } = require('../utils/jointHolders');
 const { lastInstalmentDate, dividendMonthOf } = require('../utils/schemeHelpers');
 
@@ -1314,7 +1316,7 @@ class ReportService {
     }
 
     const groupIds = [...new Set(auctions.map((a) => a.group_id))];
-    const groups = await ChitsGroup.findAll({ where: { id: { [Op.in]: groupIds } }, attributes: ['id', 'group_name', 'chit_amount', 'no_of_installments'] });
+    const groups = await ChitsGroup.findAll({ where: { id: { [Op.in]: groupIds } }, attributes: ['id', 'group_name', 'chit_amount', 'no_of_installments', 'scheme_configuration_id'] });
     const groupById = groups.reduce((acc, g) => { acc[g.id] = g; return acc; }, {});
 
     const bidderIds = [...new Set(auctions.map((a) => a.bidder_id).filter(Boolean))];
@@ -1338,7 +1340,7 @@ class ReportService {
     const rows = auctions.map((a) => {
       const g = groupById[a.group_id];
       const w = a.bidder_id ? bidderById[a.bidder_id] : null;
-      const chitValue = round2(a.chit_amount || (g && g.chit_amount));
+      const chitValue = round2(chitValueOf(a, g));
       return {
         id: a.id,
         auction_number: a.auction_number,
@@ -1355,6 +1357,7 @@ class ReportService {
         bid_amount: round2(a.bid_amount),
         bid_loss: round2(a.bid_loss),
         commission: round2(a.company_commission),
+        commission_earned: commissionEarned(a, g),
         gst_percent: a.gst_number_percentage != null ? Number(a.gst_number_percentage) : null,
         gst: round2(a.gst_amount),
         net_prize_payable: round2(a.bid_payable),
@@ -1719,7 +1722,6 @@ class ReportService {
     const asOn = as_on_date || (await businessDateStr());
     const round2 = (n) => parseFloat(Number(n || 0).toFixed(2));
     const MODE = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank', 5: 'Mixed', 6: 'From Advance', 7: 'B.P.Adj', 8: 'From Bid Advance' };
-    const daysBetween = (from, to) => Math.max(0, Math.round((Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86400000));
     const GROUP_STATUS = { 0: 'Upcoming', 1: 'Running', 2: 'Completed' };
     const dateStr = (d) => (d ? String(d).slice(0, 10) : null);
     const MONTH_NAMES = ['JAN', 'FEB', 'MAR', 'APR', 'MAY', 'JUN', 'JUL', 'AUG', 'SEP', 'OCT', 'NOV', 'DEC'];
@@ -1877,10 +1879,10 @@ class ReportService {
     if (wonAuctionIds.length) {
       const adjRows = await CustomerPayment.findAll({
         where: { prize_auction_id: { [Op.in]: wonAuctionIds }, payment_mode: 7, payment_status: 1, payment_date: { [Op.lte]: asOn } },
-        attributes: ['prize_auction_id', 'received_amount'],
+        attributes: ['prize_auction_id', 'received_amount', 'penalty_paid'],
         raw: true,
       });
-      adjRows.forEach((p) => bpAdjustedByAuction.set(p.prize_auction_id, round2((bpAdjustedByAuction.get(p.prize_auction_id) || 0) + (parseFloat(p.received_amount) || 0))));
+      adjRows.forEach((p) => bpAdjustedByAuction.set(p.prize_auction_id, round2((bpAdjustedByAuction.get(p.prize_auction_id) || 0) + (parseFloat(p.received_amount) || 0) + (parseFloat(p.penalty_paid) || 0))));
     }
     const advanceByEnrollment = new Map();
     const addAdvance = (id, amt) => advanceByEnrollment.set(id, round2((advanceByEnrollment.get(id) || 0) + (parseFloat(amt) || 0)));
@@ -2067,7 +2069,7 @@ class ReportService {
           due_date: dateStr(i.due_date),
           payable,
           paid,
-          days_pending: daysBetween(dateStr(i.due_date), asOn),
+          days_pending: daysLate(i, asOn, netDue > 0.005),
           penalty: penaltyDue,
           total_due: round2(netDue + penaltyDue),
         };

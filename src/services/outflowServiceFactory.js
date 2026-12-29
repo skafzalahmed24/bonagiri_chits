@@ -1,6 +1,7 @@
 const { PaymentAccount, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const { statusFilter, cancelStamp } = require('../utils/cancellable');
+const { syncCashNotes } = require('./cashNotesService');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError } = require('../utils/moneyControls');
 
 /**
@@ -67,9 +68,12 @@ module.exports = function makeOutflowService({ Model, entity, label, fields }) {
       if (!data.account_id) throw new Error('Choose the account the money is paid from');
       if (data.id) assertAdmin(user, `edit a ${label.toLowerCase()}`);
 
+      const byName = await actorName(user);
       const transaction = await sequelize.transaction();
       try {
         let row;
+        let old = null;
+        let account;
         if (data.id) {
           row = await Model.findOne({ where: { id: data.id, company_id }, transaction, lock: true });
           if (!row) throw new Error(`${label} not found or cancelled`);
@@ -83,12 +87,14 @@ module.exports = function makeOutflowService({ Model, entity, label, fields }) {
           target.current_balance = Number(target.current_balance) - amount;
           if (target.current_balance < 0) throw new Error('Insufficient balance in selected account');
           for (const a of Object.values(accs)) await a.save({ transaction });
+          old = { account: accs[row.account_id], amount: -Number(row.amount) };
+          account = target;
 
           await row.update({ ...pick(data), date: data.date, amount, account_id: data.account_id, reference_no: data.reference_no, narration: data.narration }, { transaction });
         } else {
           await enforceLock({ companyId: company_id, user, entity, action: 'create', dates: [data.date], overrideReason: data.override_reason, transaction });
           const accs = await lockAccounts([data.account_id], company_id, transaction);
-          const account = accs[Number(data.account_id)];
+          account = accs[Number(data.account_id)];
           if (!account) throw new Error('Invalid Account');
           if (!account.is_active) throw new Error('Selected account is inactive');
           if (Number(account.current_balance) < amount) throw new Error('Insufficient balance in selected account');
@@ -97,6 +103,7 @@ module.exports = function makeOutflowService({ Model, entity, label, fields }) {
 
           row = await Model.create({ ...pick(data), date: data.date, amount, account_id: data.account_id, reference_no: data.reference_no, narration: data.narration, company_id }, { transaction });
         }
+        await syncCashNotes({ companyId: company_id, sourceType: entity, sourceId: row.id, date: data.date, old, next: { account, amount: -amount, notes: data.cash_notes }, byName, transaction });
         await transaction.commit();
         return row;
       } catch (error) {
@@ -121,7 +128,9 @@ module.exports = function makeOutflowService({ Model, entity, label, fields }) {
           account.current_balance = Number(account.current_balance) + Number(row.amount);
           await account.save({ transaction });
         }
-        await row.update(cancelStamp({ id: user.id, display_name: await actorName(user) }, why), { transaction });
+        const byName = await actorName(user);
+        await syncCashNotes({ companyId: company_id, sourceType: entity, sourceId: row.id, old: { account, amount: -Number(row.amount) }, byName, transaction });
+        await row.update(cancelStamp({ id: user.id, display_name: byName }, why), { transaction });
         await transaction.commit();
         return row;
       } catch (error) {

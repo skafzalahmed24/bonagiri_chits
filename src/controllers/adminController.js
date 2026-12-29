@@ -296,7 +296,7 @@ const updateChitsGroupStatus = async (req, res) => {
 const checkChitsGroupCapacity = async (req, res) => {
   try {
     const { id } = req.body || req.params || {};
-    return await adminService.checkChitsGroupCapacityService(res, id);
+    return await adminService.checkChitsGroupCapacityService(res, id, await adminService.resolveCompanyIdForAuth(req.user));
   } catch (error) {
     console.error('Error in checkChitsGroupCapacity:', error);
     return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');
@@ -777,7 +777,9 @@ const getCompanyById = async (req, res) => {
   try {
     const { id } = req.body || {};
     const companyId = await adminService.resolveCompanyIdForAuth(req.user);
-      return await adminService.getCompanyByIdService(res, id, companyId);
+    // The super admin opens any company; a company or its staff only their own.
+    if (req.user.role !== 'superadmin' && String(id) !== String(companyId)) return errorResponse(res, statusCodes.NOT_FOUND, 'Company not found');
+    return await adminService.getCompanyByIdService(res, id, companyId);
   } catch (error) {
     console.error('Error in getCompanyById:', error);
     return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');
@@ -893,11 +895,9 @@ const getEnrollmentById = async (req, res) => {
 };
 
 const getUpcomingChitById = async (req, res) => {
-  const { error, value } = getByIdSchema.validate(req.query);
-  if (error) return errorResponse(res, statusCodes.BAD_REQUEST, error.details[0].message);
-
+  // The body is already checked by the route (getByIdSchema)
   const companyId = await adminService.resolveCompanyIdForAuth(req.user);
-  await adminService.getUpcomingChitByIdService(res, value.id, companyId);
+  await adminService.getUpcomingChitByIdService(res, req.body.id, companyId);
 };
 
 // Staff Controllers
@@ -1790,7 +1790,7 @@ const updateMemberReferralStatus = async (req, res) => {
 
 const searchEnquiry = async (req, res) => {
   try {
-    return await adminService.searchEnquiryService(res, req.body);
+    return await adminService.searchEnquiryService(res, req.body, await adminService.resolveCompanyIdForAuth(req.user));
   } catch (error) {
     console.error('Error in searchEnquiry:', error);
     return errorResponse(res, statusCodes.INTERNAL_SERVER_ERROR, 'Internal server error');

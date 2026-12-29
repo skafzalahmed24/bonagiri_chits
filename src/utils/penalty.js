@@ -8,17 +8,50 @@
  */
 
 /**
- * One day's penalty on an overdue instalment, in rupees (rounded to the paisa).
- * The group's rate — penality_for_nps, or penality_for_ps once the ticket has won —
- * is a percentage of the instalment amount per day (owner decision P1, 27 Sep 2026).
- * A blank or zero rate means no penalty.
+ * The group's penalty rate: penality_for_nps, or penality_for_ps once the ticket has won. It is a percentage of the
+ * unpaid instalment amount PER MONTH of 30 days (owner decision 29 Dec 2026, tester sheet row 134; it replaces the
+ * per-day meaning of decision P1, 27 Sep 2026). A blank or zero rate means no penalty.
  */
+const PENALTY_DAYS_PER_MONTH = 30;
 const penaltyPercentFor = (group, isPrized) => (isPrized
   ? (parseFloat(group.penality_for_ps) || 0)
   : (parseFloat(group.penality_for_nps) || 0));
 
-const dailyPenaltyFor = (group, isPrized, dueAmount) =>
-  Math.round((parseFloat(dueAmount) || 0) * penaltyPercentFor(group, isPrized)) / 100;
+/**
+ * Penalty for a number of days late = instalment x % / 30 x days, in whole rupees (the apps read some totals that
+ * include penalty as whole numbers). Example: 10,000 at 3% for 10 days = 100.
+ */
+const penaltyForDays = (group, isPrized, dueAmount, days) =>
+  Math.round(((parseFloat(dueAmount) || 0) * penaltyPercentFor(group, isPrized) * Math.max(0, Number(days) || 0)) / (100 * PENALTY_DAYS_PER_MONTH));
+
+/**
+ * What the scheduler adds when `days` more days have passed after `daysCharged` days. It is the difference between
+ * the two totals, so a daily run and one catch-up run end on the same penalty (rounding each day would drift).
+ */
+const penaltyIncrement = (group, isPrized, dueAmount, daysCharged, days) => {
+  const before = Math.max(0, Number(daysCharged) || 0);
+  return Math.max(0, penaltyForDays(group, isPrized, dueAmount, before + days) - penaltyForDays(group, isPrized, dueAmount, before));
+};
+
+/**
+ * How a penalty still owed is explained to the office. The "per day" sentence is used only when it is the sum that was
+ * really charged (instalment x % / 30 a day); a late-joining charge, a part payment or a waiver has no daily rate, so
+ * then only the amount and the days late are shown (role testing 29 Dec 2026).
+ */
+const penaltyBreakdown = (group, dueAmount, days, owed) => {
+  const amount = Math.round((Number(owed) || 0) * 100) / 100;
+  if (amount <= 0) return { daily: 0, text: null };
+  const late = Math.max(0, Number(days) || 0);
+  const s = late === 1 ? '' : 's';
+  for (const isPrized of [false, true]) {
+    const daily = ((parseFloat(dueAmount) || 0) * penaltyPercentFor(group, isPrized)) / (100 * PENALTY_DAYS_PER_MONTH);
+    if (daily > 0 && late > 0 && Math.abs(daily * late - amount) <= 0.5) {
+      const shown = Math.round(daily * 100) / 100;
+      return { daily: shown, text: `₹${shown} per day × ${late} day${s} = ₹${amount.toFixed(2)} total penalty` };
+    }
+  }
+  return { daily: 0, text: late > 0 ? `₹${amount.toFixed(2)}, ${late} day${s} late` : `₹${amount.toFixed(2)}` };
+};
 
 /** Any date value (DATEONLY string, timestamp string or Date) → 'YYYY-MM-DD'. */
 const toDateStr = (value) => {
@@ -37,7 +70,22 @@ const toUTC = (dateStr) => {
 /** Whole days from a to b ('YYYY-MM-DD'); negative when b is earlier. */
 const daysBetween = (a, b) => Math.round((toUTC(b) - toUTC(a)) / 86400000);
 
+/**
+ * Days late as every screen shows them (tester sheet row 114): due date to `asOn`. The saved `over_due_days_count` is the
+ * scheduler's own counter and can be too high (an old fault, or a test business date moved forward and back), so it is not
+ * shown. It is used only for an instalment already paid with just its penalty open, where the count stopped at the payment.
+ */
+const daysLate = (inst, asOn, instalmentOwed = true) => {
+  const due = toDateStr(inst && inst.due_date);
+  // A moment in time is taken as the day in India, as in the reports; the server clock runs in UTC.
+  const on = asOn instanceof Date ? asOn.toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' }) : toDateStr(asOn);
+  if (!due || !on) return 0;
+  const days = Math.max(0, daysBetween(due, on));
+  const saved = Number(inst.over_due_days_count) || 0;
+  return !instalmentOwed && saved > 0 ? Math.min(saved, days) : days;
+};
+
 /** 'YYYY-MM-DD' plus n days. */
 const addDays = (dateStr, n) => new Date(toUTC(dateStr) + n * 86400000).toISOString().slice(0, 10);
 
-module.exports = { dailyPenaltyFor, penaltyPercentFor, toDateStr, daysBetween, addDays };
+module.exports = { penaltyForDays, penaltyIncrement, penaltyPercentFor, penaltyBreakdown, toDateStr, daysBetween, daysLate, addDays };

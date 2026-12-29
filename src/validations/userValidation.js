@@ -234,6 +234,8 @@ const getSubmissionsSchema = Joi.object({
 const submitCollectionPaymentSchema = Joi.object({
   collection_agent_id: Joi.number().integer().optional(),
   member_id: Joi.number().integer().required(),
+  // Optional: pay only this chit (web). The apps do not send it and keep paying the oldest dues of all chits.
+  group_id: Joi.string().uuid().allow('', null).optional(),
   payment_type: Joi.number().integer().valid(1, 2, 3, 4, 5).required(),
   amount: Joi.number().precision(2).positive().required(),
   cash: Joi.object().optional(),

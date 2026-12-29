@@ -1,6 +1,7 @@
 const { SelfTransfer, PaymentAccount, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const { statusFilter, cancelStamp } = require('../utils/cancellable');
+const { syncCashNotes } = require('./cashNotesService');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError } = require('../utils/moneyControls');
 
 /**
@@ -30,6 +31,14 @@ const assertNotNegative = (accs) => {
   for (const a of Object.values(accs)) {
     if (Number(a.current_balance) < 0) throw new Error(`Insufficient balance in ${a.name}`);
   }
+};
+
+// The cash side of a transfer: money leaving or reaching the cash box. Cash to cash (or bank to bank) moves no notes in or out.
+const cashSide = (from, to, amount) => {
+  const fromCash = from?.account_type === 'CASH';
+  const toCash = to?.account_type === 'CASH';
+  if (fromCash === toCash) return null;
+  return fromCash ? { account: from, amount: -Number(amount) } : { account: to, amount: Number(amount) };
 };
 
 const include = [
@@ -63,6 +72,7 @@ class SelfTransferService {
     if (!(amount > 0)) throw new Error('Amount must be greater than zero');
     if (data.id) assertAdmin(user, 'edit a self transfer');
 
+    const byName = await actorName(user);
     const transaction = await sequelize.transaction();
     try {
       let transfer = null;
@@ -93,8 +103,11 @@ class SelfTransferService {
       assertNotNegative(accs);
       for (const a of Object.values(accs)) await a.save({ transaction });
 
+      const old = transfer && cashSide(accs[transfer.from_account_id], accs[transfer.to_account_id], transfer.amount);
+      const next = cashSide(from, to, amount);
       const fields = { date: data.date, from_account_id: data.from_account_id, to_account_id: data.to_account_id, amount, narration: data.narration };
       transfer = transfer ? await transfer.update(fields, { transaction }) : await SelfTransfer.create({ ...fields, company_id }, { transaction });
+      await syncCashNotes({ companyId: company_id, sourceType: 'self_transfer', sourceId: transfer.id, date: data.date, old, next: next && { ...next, notes: data.cash_notes }, byName, transaction });
 
       await transaction.commit();
       return transfer;
@@ -122,7 +135,9 @@ class SelfTransferService {
       assertNotNegative(accs);
       for (const a of Object.values(accs)) await a.save({ transaction });
 
-      await transfer.update(cancelStamp({ id: user.id, display_name: await actorName(user) }, why), { transaction });
+      const byName = await actorName(user);
+      await syncCashNotes({ companyId: company_id, sourceType: 'self_transfer', sourceId: transfer.id, old: cashSide(accs[transfer.from_account_id], accs[transfer.to_account_id], amount), byName, transaction });
+      await transfer.update(cancelStamp({ id: user.id, display_name: byName }, why), { transaction });
       await transaction.commit();
       return transfer;
     } catch (error) {

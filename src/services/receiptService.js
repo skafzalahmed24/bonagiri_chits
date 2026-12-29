@@ -1,6 +1,7 @@
 const { CustomerPayment, ChitsInstallment, Enrollment, ChitsGroup, PaymentAccount, MemberAdvance, Company, sequelize } = require('../models');
 const fcmService = require('./fcmService');
 const chargeService = require('./chargeService');
+const { removeReceiptCash } = require('./cashNotesService');
 const { holderMembersOf } = require('../utils/jointHolders');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError } = require('../utils/moneyControls');
 
@@ -60,6 +61,11 @@ async function cancelInTransaction({ companyId, customer_payment_id, why, byName
       if (Number(a.current_balance) < 0) throw new MoneyRuleError(`${a.name} would go below zero. Move money into it first, then cancel.`, 'INSUFFICIENT');
     }
     for (const a of Object.values(accs)) await a.save({ transaction });
+    // The notes go back out too (sheet row 132).
+    const cashPart = parts.find((p) => p.type === 'CASH');
+    if (cashPart) {
+      await removeReceiptCash({ companyId, receipt: cp, account: accs[cashPart.id], amount: cashPart.amount, byName, transaction });
+    }
 
     // A receipt paid from an advance gives the amount back to that advance.
     if (cp.member_advance_id) {

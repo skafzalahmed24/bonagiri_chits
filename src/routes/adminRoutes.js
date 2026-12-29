@@ -98,16 +98,16 @@ router.post('/banner/status', authMiddleware.authenticateToken, authMiddleware.r
 router.post('/logout', authMiddleware.authenticateToken, adminController.logout);
 
 // Protected company routes
-router.post('/company/store-or-update', authMiddleware.authenticateToken, validate(adminValidation.companyValidator), adminController.storeOrUpdateCompanyRegistraction);
-router.post('/company/get-all', authMiddleware.authenticateToken, validate(adminValidation.getAllCompanySchema), adminController.getAllCompanyDetails);
-router.post('/company/delete', authMiddleware.authenticateToken, validate(adminValidation.deleteCompanySchema), adminController.deleteCompany);
+router.post('/company/store-or-update', authMiddleware.authenticateToken, authMiddleware.requireRole('superadmin'), validate(adminValidation.companyValidator), adminController.storeOrUpdateCompanyRegistraction);
+router.post('/company/get-all', authMiddleware.authenticateToken, authMiddleware.requireRole('superadmin'), validate(adminValidation.getAllCompanySchema), adminController.getAllCompanyDetails);
+router.post('/company/delete', authMiddleware.authenticateToken, authMiddleware.requireRole('superadmin'), validate(adminValidation.deleteCompanySchema), adminController.deleteCompany);
 
 //member routes
-router.post('/member/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.memberValidator), adminController.storeOrUpdateMember);
+router.post('/member/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), authMiddleware.requireAdminToChange, validate(adminValidation.memberValidator), adminController.storeOrUpdateMember);
 router.post('/member/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.getAllMemberSchema), adminController.getAllMemberDetails);
 router.post('/member/report-360', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.getMember360ReportSchema), adminController.getMember360Report);
 router.post('/member/overall-report', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.getMember360ReportSchema), adminController.getMember360Report);
-router.post('/member/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.deleteMemberSchema), adminController.deleteMember);
+router.post('/member/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteMemberSchema), adminController.deleteMember);
 router.post('/member/verification/send-otp', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.sendMemberOtpSchema), adminController.sendMemberVerificationOtp);
 router.post('/member/verification/verify-otp', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.verifyMemberOtpSchema), adminController.verifyMemberOtp);
 
@@ -115,19 +115,19 @@ router.post('/member/verification/verify-otp', authMiddleware.authenticateToken,
 router.post('/upload/document', authMiddleware.authenticateToken, uploadMiddleware.array('document', 20), validate(adminValidation.uploadDocumentSchema), adminController.uploadDocument);
 
 // routes management
-router.post('/route/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), validate(adminValidation.routeValidator), adminController.storeOrUpdateRoute);
+router.post('/route/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), authMiddleware.requireAdminToChange, validate(adminValidation.routeValidator), adminController.storeOrUpdateRoute);
 router.post('/route/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), validate(adminValidation.getAllRouteSchema), adminController.getAllRouteDetails);
-router.post('/route/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), validate(adminValidation.deleteRouteSchema), adminController.deleteRoute);
+router.post('/route/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), authMiddleware.requireAdminToChange, validate(adminValidation.deleteRouteSchema), adminController.deleteRoute);
 
 // area management
-router.post('/area/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), validate(adminValidation.areaValidator), adminController.storeOrUpdateArea);
+router.post('/area/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), authMiddleware.requireAdminToChange, validate(adminValidation.areaValidator), adminController.storeOrUpdateArea);
 router.post('/area/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), validate(adminValidation.getAllAreaSchema), adminController.getAllAreaDetails);
-router.post('/area/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), validate(adminValidation.deleteAreaSchema), adminController.deleteArea);
+router.post('/area/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteAreaSchema), adminController.deleteArea);
 
 // chits-group management
-router.post('/chits-group/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), validate(adminValidation.chitsGroupValidator), adminController.storeOrUpdateChitsGroup);
+router.post('/chits-group/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), authMiddleware.requireAdminToChange, validate(adminValidation.chitsGroupValidator), adminController.storeOrUpdateChitsGroup);
 router.post('/chits-group/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), validate(adminValidation.getAllChitsGroupSchema), adminController.getAllChitsGroupDetails);
-router.post('/chits-group/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), validate(adminValidation.deleteChitsGroupSchema), adminController.deleteChitsGroup);
+router.post('/chits-group/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteChitsGroupSchema), adminController.deleteChitsGroup);
 router.post('/chits-group/update-status', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), validate(adminValidation.updateChitsGroupStatusSchema), adminController.updateChitsGroupStatus);
 router.post('/chits-group/check-capacity', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHITS), validate(adminValidation.getByIdSchema), adminController.checkChitsGroupCapacity);
 
@@ -143,46 +143,46 @@ router.post('/get-countries', authMiddleware.authenticateToken, validate(adminVa
 router.post('/get-states', authMiddleware.authenticateToken, validate(adminValidation.getStatesSchema), adminController.getStatesList);
 
 // district routes
-router.post('/district/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_DISTRICTS), validate(adminValidation.districtValidator), adminController.storeOrUpdateDistrict);
+router.post('/district/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_DISTRICTS), authMiddleware.requireAdminToChange, validate(adminValidation.districtValidator), adminController.storeOrUpdateDistrict);
 router.post('/district/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_DISTRICTS), validate(adminValidation.getAllDistrictSchema), adminController.getAllDistrictDetails);
 router.post('/get-districts', authMiddleware.authenticateToken, validate(adminValidation.getDistrictsSchema), adminController.getDistrictsList);
 
 // city routes
-router.post('/city/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CITIES), validate(adminValidation.cityValidator), adminController.storeOrUpdateCity);
+router.post('/city/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CITIES), authMiddleware.requireAdminToChange, validate(adminValidation.cityValidator), adminController.storeOrUpdateCity);
 router.post('/city/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CITIES), validate(adminValidation.getAllCitySchema), adminController.getAllCityDetails);
-router.post('/city/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CITIES), validate(adminValidation.deleteCitySchema), adminController.deleteCity);
+router.post('/city/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CITIES), authMiddleware.requireAdminToChange, validate(adminValidation.deleteCitySchema), adminController.deleteCity);
 
 router.post('/fetch-static-dropdown', authMiddleware.authenticateToken, validate(adminValidation.fetchStaticDropdownSchema), adminController.fetchStaticDropdown);
 router.post('/fetch-static-dropdown-subcategory', authMiddleware.authenticateToken, adminController.getAllSubcategories);
 
 // Enrollment Routes
 router.post('/enrollment/late-join-preview', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.lateJoinPreviewSchema), adminController.lateJoinPreview);
-router.post('/enrollment/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.enrollmentValidator), adminController.storeOrUpdateEnrollment);
+router.post('/enrollment/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), authMiddleware.requireAdminToChange, validate(adminValidation.enrollmentValidator), adminController.storeOrUpdateEnrollment);
 router.post('/enrollment/joint-holders/update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.updateJointHoldersSchema), adminController.updateJointHolders);
 router.post('/enrollment/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.getEnrollmentSchema), adminController.getAllEnrollmentDetails);
-router.post('/enrollment/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.deleteEnrollmentSchema), adminController.deleteEnrollment);
+router.post('/enrollment/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteEnrollmentSchema), adminController.deleteEnrollment);
 router.post('/enrollment/get-position-numbers', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ENROLLMENTS), validate(adminValidation.getPositionNumbersSchema), adminController.getPositionNumbers);
 
 // upcoming-chit routes
-router.post('/upcoming-chit/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), validate(adminValidation.upcomingChitValidator), adminController.storeOrUpdateUpcomingChit);
+router.post('/upcoming-chit/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), authMiddleware.requireAdminToChange, validate(adminValidation.upcomingChitValidator), adminController.storeOrUpdateUpcomingChit);
 router.post('/upcoming-chit/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), validate(adminValidation.getAllUpcomingChitSchema), adminController.getAllUpcomingChits);
-router.post('/upcoming-chit/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), validate(adminValidation.deleteUpcomingChitSchema), adminController.deleteUpcomingChit);
+router.post('/upcoming-chit/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_UPCOMING), authMiddleware.requireAdminToChange, validate(adminValidation.deleteUpcomingChitSchema), adminController.deleteUpcomingChit);
 
 router.post('/favorite/update', authMiddleware.authenticateToken, validate(adminValidation.updateFavoritesSchema), adminController.updateFavorites);
 
 //fetch members by group id 
-router.post('/group/members', authMiddleware.authenticateToken, validate(adminValidation.getGroupMembersSchema), adminController.getGroupMembers);
+router.post('/group/members', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getGroupMembersSchema), adminController.getGroupMembers);
 
 // suit-file-information routes
-router.post('/suit-file-information/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), validate(adminValidation.suitFileInformationValidator), adminController.storeOrUpdateSuitFileInformation);
+router.post('/suit-file-information/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), authMiddleware.requireAdminToChange, validate(adminValidation.suitFileInformationValidator), adminController.storeOrUpdateSuitFileInformation);
 router.post('/suit-file-information/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), validate(adminValidation.getAllSuitFileInformationSchema), adminController.getAllSuitFileInformation);
-router.post('/suit-file-information/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), validate(adminValidation.deleteSuitFileInformationSchema), adminController.deleteSuitFileInformation);
+router.post('/suit-file-information/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SUIT_FILE), authMiddleware.requireAdminToChange, validate(adminValidation.deleteSuitFileInformationSchema), adminController.deleteSuitFileInformation);
 
 // auction routes
-router.post('/auction/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.auctionValidator), adminController.storeOrUpdateAuction);
+router.post('/auction/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), authMiddleware.requireAdminToChange, validate(adminValidation.auctionValidator), adminController.storeOrUpdateAuction);
 router.post('/auction/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.getAllAuctionsSchema), adminController.getAllAuctions);
 router.post('/auction/progress', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.getAuctionProgressSchema), adminController.getAuctionProgress);
-router.post('/auction/delete',authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.deleteAuctionSchema), adminController.deleteAuction);
+router.post('/auction/delete',authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteAuctionSchema), adminController.deleteAuction);
 
 // agent by type routes
 router.post('/agent/get-by-type', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AGENT_SETUP), validate(adminValidation.getAgentTargetSchema), adminController.getAgentByAgentType);
@@ -197,7 +197,7 @@ router.post('/member/businesslist-under-members', authMiddleware.authenticateTok
 // Company Setup — the company's own profile; scoped to the token, no id accepted.
 router.post('/company/setup/get', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.U_COMPANY_SETUP), adminController.getCompanySetup);
 router.post('/company/setup/update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.U_COMPANY_SETUP), validate(adminValidation.companySetupSchema), adminController.updateCompanySetup);
-router.post('/company/get-by-id', authMiddleware.authenticateToken, validate(adminValidation.getByIdSchema), adminController.getCompanyById);
+router.post('/company/get-by-id', authMiddleware.authenticateToken, authMiddleware.requireRole(['superadmin', 'company', 'staff']), validate(adminValidation.getByIdSchema), adminController.getCompanyById);
 router.post('/member/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermissionOrUserRole(MODULES.M_MEMBERS, 'member'), validate(adminValidation.getByIdSchema), adminController.getMemberById);
 router.post('/route/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ROUTES), validate(adminValidation.getByIdSchema), adminController.getRouteById);
 router.post('/area/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_AREAS), validate(adminValidation.getByIdSchema), adminController.getAreaById);
@@ -213,29 +213,29 @@ router.post('/auction/get-by-id', authMiddleware.authenticateToken, authMiddlewa
 router.post('/auction/payout-breakdown', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AUCTIONS), validate(adminValidation.getByIdSchema), adminController.getAuctionPayoutBreakdown);
 
 
-router.post('/group-under-static-list/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), validate(adminValidation.getAllGroupUnderStaticListsSchema), adminController.getAllGroupUnderStaticLists);
-router.post('/group-under-static-list/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), validate(adminValidation.groupUnderStaticListValidator), adminController.storeOrUpdateGroupUnderStaticList);
-router.post('/group-under-static-list/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), validate(adminValidation.deleteGroupUnderStaticListSchema), adminController.deleteGroupUnderStaticList);
+router.post('/group-under-static-list/get-all', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission([MODULES.M_ACC_GROUPS, MODULES.M_ACCOUNTS]), validate(adminValidation.getAllGroupUnderStaticListsSchema), adminController.getAllGroupUnderStaticLists);
+router.post('/group-under-static-list/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), authMiddleware.requireAdminToChange, validate(adminValidation.groupUnderStaticListValidator), adminController.storeOrUpdateGroupUnderStaticList);
+router.post('/group-under-static-list/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_GROUPS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteGroupUnderStaticListSchema), adminController.deleteGroupUnderStaticList);
 router.post('/group-under-static-list/get-by-id', authMiddleware.authenticateToken, validate(adminValidation.getByIdSchema), adminController.getGroupUnderStaticListById);
 
-router.post('/account-creation-details/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), validate(adminValidation.storeOrUpdateAccountCreationDetailSchema), adminController.storeOrUpdateAccountCreationDetail);
+router.post('/account-creation-details/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), authMiddleware.requireAdminToChange, validate(adminValidation.storeOrUpdateAccountCreationDetailSchema), adminController.storeOrUpdateAccountCreationDetail);
 router.post('/account-creation-details/get-all', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission(LEDGER_ACCOUNT_READERS), validate(adminValidation.getAllGroupUnderStaticListsSchema), adminController.getAllAccountCreationDetails);
 router.post('/account-creation-details/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), validate(adminValidation.getByIdSchema), adminController.getAccountCreationDetailById);
 router.post('/account-creation-details/bulk-edit', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), validate(adminValidation.bulkEditAccountCreationDetailsSchema), adminController.bulkEditAccountCreationDetails);
-router.post('/account-creation-details/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), validate(adminValidation.deleteAccountCreationDetailSchema), adminController.deleteAccountCreationDetail);
+router.post('/account-creation-details/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACCOUNTS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteAccountCreationDetailSchema), adminController.deleteAccountCreationDetail);
 router.post('/account-tree/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_ACC_TREE), validate(adminValidation.getAllAccountTreeSchema), adminController.getAllAccountTree);
 
 // self-chit routes
-router.post('/self-chit/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), validate(adminValidation.selfChitValidator), adminController.storeOrUpdateSelfChit);
+router.post('/self-chit/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), authMiddleware.requireAdminToChange, validate(adminValidation.selfChitValidator), adminController.storeOrUpdateSelfChit);
 router.post('/self-chit/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), validate(adminValidation.getAllSelfChitSchema), adminController.getAllSelfChitDetails);
 router.post('/self-chit/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), validate(adminValidation.getByIdSchema), adminController.getSelfChitById);
-router.post('/self-chit/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), validate(adminValidation.deleteSelfChitSchema), adminController.deleteSelfChit);
+router.post('/self-chit/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_SELF_CHITS), authMiddleware.requireAdminToChange, validate(adminValidation.deleteSelfChitSchema), adminController.deleteSelfChit);
 
 // fixed-scheme-chits-configuration routes
-router.post('/fixed-scheme/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), validate(adminValidation.storeOrUpdateFixedSchemeSchema), fixedSchemeController.storeOrUpdateFixedScheme);
+router.post('/fixed-scheme/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), authMiddleware.requireAdminToChange, validate(adminValidation.storeOrUpdateFixedSchemeSchema), fixedSchemeController.storeOrUpdateFixedScheme);
 router.post('/fixed-scheme/get-all', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), fixedSchemeController.getAllFixedSchemes);
 router.post('/fixed-scheme/get-by-id', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), fixedSchemeController.getFixedSchemeById);
-router.post('/fixed-scheme/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), fixedSchemeController.deleteFixedScheme);
+router.post('/fixed-scheme/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_CHIT_CONFIG), authMiddleware.requireAdminToChange, fixedSchemeController.deleteFixedScheme);
 
 // configure-business-agent-commission routes
 router.post('/configure-business-agent-commission/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_AGENT_SETUP), validate(adminValidation.configureBusinessAgentCommissionValidator), adminController.storeOrUpdateConfigureBusinessAgentCommission);
@@ -286,10 +286,10 @@ router.post('/member-advance/get-by-member', authMiddleware.authenticateToken, a
 router.post('/member-advance/apply', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_MEMBER_RECEIPTS), validate(adminValidation.applyAdvanceSchema), adminController.applyAdvance);
 
 // gallery routes
-router.post('/gallery/store-or-update', authMiddleware.authenticateToken, validate(adminValidation.galleryValidator), adminController.storeOrUpdateGallery);
-router.post('/gallery/get-all', authMiddleware.authenticateToken, validate(adminValidation.getAllGallerySchema), adminController.getAllGallery);
-router.post('/gallery/get-by-id', authMiddleware.authenticateToken, validate(adminValidation.getByIdSchema), adminController.getGalleryById);
-router.post('/gallery/delete', authMiddleware.authenticateToken, validate(adminValidation.deleteGallerySchema), adminController.deleteGallery);
+router.post('/gallery/store-or-update', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.galleryValidator), adminController.storeOrUpdateGallery);
+router.post('/gallery/get-all', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getAllGallerySchema), adminController.getAllGallery);
+router.post('/gallery/get-by-id', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getByIdSchema), adminController.getGalleryById);
+router.post('/gallery/delete', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.deleteGallerySchema), adminController.deleteGallery);
 // schedule view route
 router.post('/chits-installment/get-by-group', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission(GROUP_SCHEDULE_READERS), validate(adminValidation.getInstallmentsByGroupSchema), adminController.getInstallmentsByGroup);
 
@@ -312,17 +312,17 @@ router.post('/role/get-by-id', authMiddleware.authenticateToken, authMiddleware.
 router.post('/role/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.S_ROLES), validate(adminValidation.deleteRoleSchema), adminController.deleteRole);
 
 // Payment Accounts specific routes
-router.post('/payment-account/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_PAYMENT_ACCOUNTS), paymentAccountController.storeOrUpdatePaymentAccount);
+router.post('/payment-account/store-or-update', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_PAYMENT_ACCOUNTS), authMiddleware.requireAdminToChange, paymentAccountController.storeOrUpdatePaymentAccount);
 router.post('/payment-account/get-all', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission(PAYMENT_ACCOUNT_READERS), paymentAccountController.getAllPaymentAccounts);
 router.post('/payment-account/reconcile', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission(PAYMENT_ACCOUNT_READERS), paymentAccountController.reconcilePaymentAccount);
-router.post('/payment-account/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_PAYMENT_ACCOUNTS), paymentAccountController.deletePaymentAccount);
+router.post('/payment-account/delete', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_PAYMENT_ACCOUNTS), authMiddleware.requireAdminToChange, paymentAccountController.deletePaymentAccount);
 
 // dashboard, financials & leaderboards routes
-router.post('/dashboard/summary', authMiddleware.authenticateToken, adminController.getDashboardSummary);
-router.post('/financials/commission-earned', authMiddleware.authenticateToken, validate(adminValidation.getFinancialsDetailSchema), adminController.getCommissionEarnedDetails);
-router.post('/financials/dividend-distributed', authMiddleware.authenticateToken, validate(adminValidation.getFinancialsDetailSchema), adminController.getDividendDistributedDetails);
-router.post('/agents/leaderboard/collection', authMiddleware.authenticateToken, validate(adminValidation.getAgentLeaderboardSchema), adminController.getTopCollectionAgents);
-router.post('/agents/leaderboard/business', authMiddleware.authenticateToken, validate(adminValidation.getAgentLeaderboardSchema), adminController.getTopBusinessAgents);
+router.post('/dashboard/summary', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, adminController.getDashboardSummary);
+router.post('/financials/commission-earned', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getFinancialsDetailSchema), adminController.getCommissionEarnedDetails);
+router.post('/financials/dividend-distributed', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getFinancialsDetailSchema), adminController.getDividendDistributedDetails);
+router.post('/agents/leaderboard/collection', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getAgentLeaderboardSchema), adminController.getTopCollectionAgents);
+router.post('/agents/leaderboard/business', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getAgentLeaderboardSchema), adminController.getTopBusinessAgents);
 
 // fcm notifications routes
 router.post('/admin/notifications/register-token', authMiddleware.authenticateToken, validate(adminValidation.registerTokenSchema), adminController.registerAdminToken);
@@ -343,19 +343,19 @@ router.post('/admin/system/jobs/run', requireBusinessDateTools, authMiddleware.a
 router.post('/admin/system/audit-logs', requireBusinessDateTools, authMiddleware.authenticateToken, authMiddleware.requireRole('superadmin'), adminController.getSystemAuditLogs);
 
 // customer visit routes
-router.post('/customer-visit/list', authMiddleware.authenticateToken, validate(adminValidation.getAllCustomerVisitsSchema), adminController.getAllCustomerVisits);
-router.post('/customer-visit/details', authMiddleware.authenticateToken, validate(adminValidation.getCustomerVisitByIdSchema), adminController.getCustomerVisitById);
-router.post('/customer-visit/status', authMiddleware.authenticateToken, validate(adminValidation.updateCustomerVisitStatusSchema), adminController.updateCustomerVisitStatus);
+router.post('/customer-visit/list', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getAllCustomerVisitsSchema), adminController.getAllCustomerVisits);
+router.post('/customer-visit/details', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getCustomerVisitByIdSchema), adminController.getCustomerVisitById);
+router.post('/customer-visit/status', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.updateCustomerVisitStatusSchema), adminController.updateCustomerVisitStatus);
 
 // reports routes
 router.post('/reports/ledger', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.R_LEDGER), validate(adminValidation.ledgerReportSchema), adminController.getLedgerReport);
 router.post('/reports/statutory', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.R_GROUPS_LIST), validate(adminValidation.statutoryReportSchema), adminController.getStatutoryReport);
 
 // enquiry route
-router.post('/enquiry/search', authMiddleware.authenticateToken, adminController.searchEnquiry);
+router.post('/enquiry/search', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, adminController.searchEnquiry);
 
 // member referrals
-router.post('/refer-members', authMiddleware.authenticateToken, validate(adminValidation.getMemberReferralsSchema), adminController.getMemberReferrals);
+router.post('/refer-members', authMiddleware.authenticateToken, authMiddleware.requireOfficeUser, validate(adminValidation.getMemberReferralsSchema), adminController.getMemberReferrals);
 router.post('/refer-members/update-status', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.M_MEMBERS), validate(adminValidation.updateMemberReferralStatusSchema), adminController.updateMemberReferralStatus);
 
 // Super Admin Terms & Privacy routes
@@ -484,6 +484,7 @@ router.post('/prize-payment/get-by-id', authMiddleware.authenticateToken, prizeP
 router.post('/prize-payment/delete', authMiddleware.authenticateToken, prizePaymentPermission, prizePaymentController.deletePayment);
 router.post('/prize-payment/payable-list', authMiddleware.authenticateToken, authMiddleware.requireAnyPermission([MODULES.T_BID_PAYMENTS, MODULES.T_BID_ADVANCE, MODULES.R_BID_PAYABLE_OS]), prizePaymentController.payableList);
 router.post('/prize-payment/apply-to-dues', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_MEMBER_RECEIPTS), prizePaymentController.applyToDues);
+router.post('/prize-payment/member-dues', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_BID_PAYMENTS), validate(adminValidation.prizeMemberDuesSchema), prizePaymentController.memberDues);
 router.post('/prize-payment/adjust-dues', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_BID_PAYMENTS), validate(adminValidation.adjustPrizeDuesSchema), prizePaymentController.adjustDues);
 router.post('/prize-payment/advance-to-dues', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_MEMBER_RECEIPTS), prizePaymentController.advanceToDues);
 router.post('/prize-payment/reverse-adjustment', authMiddleware.authenticateToken, authMiddleware.requirePermission(MODULES.T_MEMBER_RECEIPTS), prizePaymentController.reverseAdjustment);

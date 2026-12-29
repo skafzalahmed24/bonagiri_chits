@@ -4,6 +4,7 @@ const { resolveCompanyIdForAuth } = require('./adminService');
 const MODULES = require('../utils/modules');
 const { staffCanView } = require('../utils/authHelpers');
 const { statusFilter, cancelStamp } = require('../utils/cancellable');
+const { syncCashNotes } = require('./cashNotesService');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError } = require('../utils/moneyControls');
 
 // Receipts (CR, BD) add to the payment account; payments (CP, BP) take from it.
@@ -33,6 +34,12 @@ const effectsOf = ({ voucher_type, account_id, source_account_id, total_amount }
   const out = [{ account_id: Number(account_id), delta: balanceSign(voucher_type) * total }];
   if (voucher_type === 'BD' && source_account_id) out.push({ account_id: Number(source_account_id), delta: -total });
   return out;
+};
+
+/** What a voucher does to the cash box: its one CASH account and the signed amount (null when no cash moves). */
+const cashEffect = (effects, accs) => {
+  const e = effects.find((x) => accs[x.account_id]?.account_type === 'CASH');
+  return e ? { account: accs[e.account_id], amount: e.delta } : null;
 };
 
 const include = [
@@ -149,6 +156,7 @@ class AccountingVoucherService {
     if (total_amount <= 0) throw new Error('Voucher total must be greater than zero.');
     if (id) assertAdmin(user, 'edit a voucher');
 
+    const byName = await actorName(user);
     const transaction = await sequelize.transaction();
     let voucherId;
     try {
@@ -187,6 +195,8 @@ class AccountingVoucherService {
         if (Number(a.current_balance) < 0) throw new Error(`Insufficient balance in ${a.name}`);
       }
       for (const a of Object.values(accs)) await a.save({ transaction });
+      const old = voucher && cashEffect(oldEffects, accs);
+      const next = cashEffect(newEffects, accs);
 
       if (voucher) {
         await voucher.update({ voucher_type, transaction_date, account_id, source_account_id, narration, total_amount }, { transaction });
@@ -195,6 +205,8 @@ class AccountingVoucherService {
         const voucher_number = await nextVoucherNumber(company_id, voucher_type, transaction);
         voucher = await AccountingVoucher.create({ company_id, voucher_type, voucher_number, transaction_date, account_id, source_account_id, narration, total_amount }, { transaction });
       }
+
+      await syncCashNotes({ companyId: company_id, sourceType: 'voucher', sourceId: voucher.id, date: transaction_date, old, next: next && { ...next, notes: data.cash_notes }, byName, transaction });
 
       await AccountingVoucherLine.bulkCreate(lines.map((line) => ({
         voucher_id: voucher.id,
@@ -237,7 +249,9 @@ class AccountingVoucherService {
       }
       for (const a of Object.values(accs)) await a.save({ transaction });
 
-      await voucher.update(cancelStamp({ id: user.id, display_name: await actorName(user) }, why), { transaction });
+      const byName = await actorName(user);
+      await syncCashNotes({ companyId: company_id, sourceType: 'voucher', sourceId: voucher.id, old: cashEffect(effects, accs), byName, transaction });
+      await voucher.update(cancelStamp({ id: user.id, display_name: byName }, why), { transaction });
       await transaction.commit();
     } catch (error) {
       await transaction.rollback();

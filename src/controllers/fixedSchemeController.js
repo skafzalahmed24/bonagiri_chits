@@ -27,6 +27,7 @@ const getAllFixedSchemes = async (req, res) => {
 const getFixedSchemeById = async (req, res) => {
   try {
     const { id } = req.body || {};
+    if (!id) return errorResponse(res, statusCodes.BAD_REQUEST, 'id is required');
     const companyId = await adminService.resolveCompanyIdForAuth(req.user);
       return await fixedSchemeService.getFixedSchemeByIdService(res, id, companyId);
   } catch (error) {

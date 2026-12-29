@@ -1,5 +1,6 @@
 const { Surety, CashDenomination, Enrollment, Member, ChitsGroup, PaymentAccount } = require('../models');
 const { Op } = require('sequelize');
+const { notesHeld } = require('./cashNotesService');
 const { DOCUMENT_KEYS, DOC_STATUS, checklist, checklistSummary } = require('../utils/documentChecklist');
 
 const round2 = (n) => parseFloat(Number(n || 0).toFixed(2));
@@ -136,18 +137,14 @@ async function cashInBooks(company_id) {
 
 async function getDenomination({ company_id, count_date }) {
   const row = await CashDenomination.findOne({ where: { company_id, count_date } });
-  // Notes held (sheet row 132): the last saved count up to this date.
-  const latest = row || await CashDenomination.findOne({
-    where: { company_id, ...(ISO_DATE.test(String(count_date)) ? { count_date: { [Op.lte]: count_date } } : {}) },
-    order: [['count_date', 'DESC']],
-  });
   const today = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
   // Books can only be compared for today: account balances are current, not historical.
   const books = count_date === today ? await cashInBooks(company_id) : null;
   return {
     count_date,
     count: row ? row.toJSON() : null,
-    notes_held: latest ? latest.toJSON() : null,
+    // Notes held (sheet row 132): the last saved count up to this date plus every cash entry after it.
+    notes_held: await notesHeld({ companyId: company_id, onDate: ISO_DATE.test(String(count_date)) ? count_date : today }),
     cash_in_books: books,
   };
 }

@@ -108,6 +108,14 @@ const requireOfficeUser = (req, res, next) => {
   return errorResponse(res, statusCodes.FORBIDDEN, 'Insufficient permissions');
 };
 
+// After a module permission: staff may view and add, only the company admin edits (a body with an id) or deletes.
+// The office lists hide Edit and Delete from staff the same way (lesson L50).
+const requireAdminToChange = (req, res, next) => {
+  if (req.user?.role === 'company') return next();
+  if (!req.path.endsWith('/delete') && !req.body?.id) return next();
+  return errorResponse(res, statusCodes.FORBIDDEN, 'Only the company admin can edit or delete this');
+};
+
 // Collection agents only: a member-portal / mobile token whose introduced_as holds the
 // collection-agent type (id 18). Company, staff, superadmin and plain member tokens are refused.
 // Which members/groups the agent may touch is checked in the service (their own tickets).
@@ -121,6 +129,7 @@ const requireCollectionAgent = (req, res, next) => {
 module.exports = {
   requireCollectionAgent,
   requireOfficeUser,
+  requireAdminToChange,
   authenticateDefaultToken,
   authenticateToken,
   authenticateSuperAdminToken,

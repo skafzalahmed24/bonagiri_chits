@@ -1,6 +1,7 @@
 const { BorrowRepay, PaymentAccount, sequelize } = require('../models');
 const { Op } = require('sequelize');
 const { statusFilter, cancelStamp } = require('../utils/cancellable');
+const { syncCashNotes } = require('./cashNotesService');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError } = require('../utils/moneyControls');
 
 /**
@@ -84,6 +85,7 @@ class BorrowRepayService {
     if (!['BORROW', 'REPAY'].includes(data.type)) throw new Error('Type must be Borrow or Repay');
     if (!data.account_id) throw new Error('Choose the account');
     if (data.id) assertAdmin(user, 'edit a borrow or repay entry');
+    const byName = await actorName(user);
 
     const transaction = await sequelize.transaction();
     try {
@@ -117,8 +119,10 @@ class BorrowRepayService {
       }
       for (const a of Object.values(accs)) await a.save({ transaction });
 
+      const old = entry && { account: accs[entry.account_id], amount: sign(entry.type) * Number(entry.amount) };
       const fields = { date: data.date, type: data.type, party_name: data.party_name, amount, account_id: data.account_id, narration: data.narration };
       entry = entry ? await entry.update(fields, { transaction }) : await BorrowRepay.create({ ...fields, company_id }, { transaction });
+      await syncCashNotes({ companyId: company_id, sourceType: 'borrow_repay', sourceId: entry.id, date: data.date, old, next: { account: target, amount: sign(data.type) * amount, notes: data.cash_notes }, byName, transaction });
 
       await transaction.commit();
       return entry;
@@ -151,7 +155,9 @@ class BorrowRepayService {
         if (account.current_balance < 0) throw new Error(`Insufficient balance in ${account.name} to cancel this entry`);
         await account.save({ transaction });
       }
-      await entry.update(cancelStamp({ id: user.id, display_name: await actorName(user) }, why), { transaction });
+      const byName = await actorName(user);
+      await syncCashNotes({ companyId: company_id, sourceType: 'borrow_repay', sourceId: entry.id, old: { account, amount: sign(entry.type) * Number(entry.amount) }, byName, transaction });
+      await entry.update(cancelStamp({ id: user.id, display_name: byName }, why), { transaction });
       await transaction.commit();
       return entry;
     } catch (error) {

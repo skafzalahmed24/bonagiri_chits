@@ -20,6 +20,18 @@ const {
   sequelize
 } = require('../models');
 const { holderNamesByEnrollment } = require('../utils/jointHolders');
+const SystemSettingsService = require('./systemSettingsService');
+const { toDateStr, daysBetween } = require('../utils/penalty');
+
+const istDay = (value) => new Date(value).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+
+/** { member_since, membership_days }: whole days from the verified date (or registration date) to the business date. */
+const membershipOf = async (member) => {
+  if (!member.is_verified) return { member_since: null, membership_days: null };
+  const since = member.verified_at ? istDay(member.verified_at) : (toDateStr(member.registration_date) || istDay(member.createdAt));
+  const today = istDay(await SystemSettingsService.getBusinessDate());
+  return { member_since: since, membership_days: Math.max(0, daysBetween(since, today)) };
+};
 
 /**
  * Generates Member 360° Comprehensive Activity & Financial Health Report with Smart Scoring & Star Rating
@@ -222,6 +234,9 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
     // --- AGGREGATE FINANCIALS & CHIT PORTFOLIO ---
     let totalChitPortfolioValue = 0;
     let totalDemandedAmount = 0;
+    // Only instalments dated up to today can be pending or overdue (lesson L61): future months are not.
+    let dueDemandAmount = 0;
+    let totalPendingAmount = 0;
     let totalPaidAmount = 0;
     let totalPenaltyPaid = 0;
     let totalPrizeMoneyReceived = 0;
@@ -248,9 +263,12 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
       let grpDemand = 0;
       let grpPaid = 0;
       let grpPenalty = 0;
+      let grpPending = 0;
 
       grpInstallments.forEach(inst => {
-        grpDemand += (parseFloat(inst.payable_amount) || 0) * meta.ratio;
+        const instDemand = (parseFloat(inst.payable_amount) || 0) * meta.ratio;
+        const paidBefore = grpPaid;
+        grpDemand += instDemand;
         if (inst.payments && inst.payments.length > 0) {
           inst.payments.forEach(p => {
             const amt = parseFloat(p.received_amount) || 0;
@@ -272,6 +290,10 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
             }
           });
         }
+        if (String(inst.due_date || '').slice(0, 10) <= todayStr) {
+          dueDemandAmount += instDemand;
+          grpPending += Math.max(0, instDemand - (grpPaid - paidBefore));
+        }
       });
 
       // If installments table is empty, use default chit installment
@@ -283,7 +305,7 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
       totalPaidAmount += grpPaid;
       totalPenaltyPaid += grpPenalty;
 
-      const grpPending = Math.max(0, grpDemand - grpPaid);
+      totalPendingAmount += grpPending;
 
       // Check if this specific ticket won an auction (joint tickets share the win)
       const grpWonAuction = wonAuctions.find(a =>
@@ -356,7 +378,6 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
     });
 
     const totalPaymentsCount = allPayments.length;
-    const totalPendingAmount = Math.max(0, totalDemandedAmount - totalPaidAmount);
     const onTimePaymentPercentage = totalPaymentsCount > 0
       ? Math.round((onTimePaymentsCount / totalPaymentsCount) * 1000) / 10
       : 100;
@@ -366,7 +387,7 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
     let paymentTimelinessScore = 40;
     if (totalPaymentsCount > 0) {
       paymentTimelinessScore = Math.round((onTimePaymentsCount / totalPaymentsCount) * 40);
-    } else if (totalDemandedAmount > 0 && totalPaidAmount === 0) {
+    } else if (dueDemandAmount > 0 && totalPaidAmount === 0) {
       paymentTimelinessScore = 0;
     } else {
       paymentTimelinessScore = 30; // Base score for fresh enrollments
@@ -374,8 +395,8 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
 
     // 2. Outstanding & Overdue Ratio (Max 25 points)
     let outstandingRatioScore = 25;
-    if (totalDemandedAmount > 0) {
-      const overdueRatio = totalPendingAmount / totalDemandedAmount;
+    if (dueDemandAmount > 0) {
+      const overdueRatio = Math.round(totalPendingAmount * 100) / 100 / dueDemandAmount;
       if (overdueRatio === 0) outstandingRatioScore = 25;
       else if (overdueRatio <= 0.10) outstandingRatioScore = 20;
       else if (overdueRatio <= 0.25) outstandingRatioScore = 14;
@@ -493,6 +514,9 @@ const getMember360ReportService = async (res, companyId, memberIdInput) => {
         date_of_birth: member.date_of_birth,
         age: member.age,
         registration_date: member.registration_date || member.createdAt,
+        // Days with the company (sheet row 123): from the verified date; members verified before it was stored count
+        // from their registration date; null = not verified yet (the screen shows N/A).
+        ...(await membershipOf(member)),
         occupation: member.occupation?.dropdown_name || null,
         employment_type: member.emp_type?.dropdown_name || null,
         organisation: member.employee_organisation || null,

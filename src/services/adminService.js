@@ -12,10 +12,12 @@ const SystemSettingsService = require('./systemSettingsService');
 const twilioService = require('./twilioService');
 const fcmService = require('./fcmService');
 const { calculateMemberRating } = require('../utils/ratingHelper');
+const { syncCashNotes } = require('./cashNotesService');
 const { MoneyRuleError, assertAdmin, assertReason, actorName, enforceLock, todayIST } = require('../utils/moneyControls');
 const chargeService = require('./chargeService');
 const { deleteUploadedFile, toFullFileUrl } = require('../utils/fileHelper');
-const { dailyPenaltyFor, penaltyPercentFor, toDateStr, daysBetween, addDays } = require('../utils/penalty');
+const { penaltyForDays, penaltyPercentFor, penaltyBreakdown, toDateStr, daysBetween, daysLate, addDays } = require('../utils/penalty');
+const { commissionEarned, chitValueOf } = require('../utils/commissionEarned');
 const { memberTicketsInGroup, ticketWin, holderMembersOf, holderDuesByEnrollment } = require('../utils/jointHolders');
 
 const formatDateDDMMYYYY = (dateVal) => {
@@ -636,7 +638,7 @@ const storeOrUpdateCompanyService = async (res, data = {}) => {
 const getAllCompanyDetailsService = async (res, min, max) => {
   const limit = parseInt(max, 10) || 10;
   const offset = parseInt(min, 10) || 0;
-  const companies = await Company.findAndCountAll({ where: { is_deleted_status: 0 }, limit, offset, order: [['createdAt', 'DESC']] });
+  const companies = await Company.findAndCountAll({ where: { is_deleted_status: 0 }, attributes: { exclude: PRIVATE_FIELDS }, limit, offset, order: [['createdAt', 'DESC']] });
   return successResponse(res, statusCodes.OK, 'Companies retrieved successfully', companies);
 };
 
@@ -758,6 +760,7 @@ const storeOrUpdateMemberService = async (res, data = {}) => {
       }
 
       memberData.is_verified = false;
+      delete memberData.verified_at; // set by the OTP check only
       const newMember = await Member.create(memberData);
       const { other_info_user_password, password, ...safeMember } = newMember.toJSON();
       return successResponse(res, statusCodes.CREATED, 'Member registered successfully', safeMember);
@@ -1163,11 +1166,10 @@ const createInstallmentsForEnrollment = async (enrollment, group, options = {}) 
     catchUp.forEach((inst, idx) => {
       inst.penalty_from_date = penaltyFromDateStr;
       if (penaltyType === 1 && amount > 0) {
-        // Spread a fixed total; the last instalment takes the rounding remainder.
-        const share = parseFloat((amount / catchUp.length).toFixed(2));
-        inst.penalty_amount = idx === catchUp.length - 1
-          ? parseFloat((amount - share * (catchUp.length - 1)).toFixed(2))
-          : share;
+        // Spread a fixed total: whole rupees when the total is whole (penalties carry no paise), and the parts always add up.
+        const unit = Number.isInteger(amount) ? 1 : 100;
+        const upTo = (n) => Math.round((amount * unit * n) / catchUp.length);
+        inst.penalty_amount = (upTo(idx + 1) - upTo(idx)) / unit;
       } else if (penaltyType === 2 && amount > 0) {
         inst.penalty_amount = amount;
       }
@@ -1575,9 +1577,9 @@ const updateChitsGroupStatusService = async (res, id, chits_group_status) => {
   }
 };
 
-const checkChitsGroupCapacityService = async (res, id) => {
+const checkChitsGroupCapacityService = async (res, id, companyId) => {
   try {
-    const chitsGroup = await ChitsGroup.findByPk(id, { attributes: ['id', 'no_of_installments', 'group_name', 'chits_group_status'] });
+    const chitsGroup = isMalformedId(id, 'uuid') ? null : await ChitsGroup.findOne({ where: { id, company_id: companyId }, attributes: ['id', 'no_of_installments', 'group_name', 'chits_group_status'] });
     if (!chitsGroup) return errorResponse(res, statusCodes.NOT_FOUND, 'Chits group not found');
 
     const enrollmentsCount = await Enrollment.count({ where: { group_id: id, delete_status: 0 } });
@@ -2460,9 +2462,8 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
     });
 
     const { penaltyOwed } = require('./installmentBalanceHelper');
-    const businessDateObj = await SystemSettingsService.getBusinessDate();
-    const today = new Date(businessDateObj);
-    today.setHours(0, 0, 0, 0);
+    const penaltyRates = await ChitsGroup.findByPk(group_id, { attributes: ['penality_for_ps', 'penality_for_nps'], raw: true });
+    const businessDay = await SystemSettingsService.getBusinessDate();
 
     const rows = installments.map(inst => {
       const paidSoFar = inst.payments ? inst.payments.reduce((sum, p) => sum + parseFloat(p.received_amount || 0), 0) : 0;
@@ -2470,28 +2471,8 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
       // Additive (P1a, 2026-10-21): penalty already paid on verified receipts, and what is still owed.
       const penaltyPaid = inst.payments ? inst.payments.reduce((sum, p) => sum + (parseFloat(p.penalty_paid) || 0), 0) : 0;
       const penOwedVal = penaltyOwed(inst.penalty_amount, penaltyPaid);
-      let overdueDays = inst.over_due_days_count || 0;
-      if (overdueDays <= 0 && inst.due_date) {
-        const dDate = new Date(inst.due_date);
-        dDate.setHours(0, 0, 0, 0);
-        if (dDate < today) {
-          overdueDays = Math.max(0, Math.floor((today.getTime() - dDate.getTime()) / (1000 * 60 * 60 * 24)));
-        }
-      }
-      let dailyPenalty = 0;
-      let penaltyBreakdownText = null;
-      if (penOwedVal > 0) {
-        if (overdueDays > 1) {
-          dailyPenalty = parseFloat((penOwedVal / overdueDays).toFixed(2));
-          penaltyBreakdownText = `₹${dailyPenalty} per day × ${overdueDays} days = ₹${penOwedVal.toFixed(2)} total penalty`;
-        } else if (overdueDays === 1) {
-          dailyPenalty = parseFloat(penOwedVal.toFixed(2));
-          penaltyBreakdownText = `₹${dailyPenalty} per day × 1 day = ₹${penOwedVal.toFixed(2)} total penalty`;
-        } else {
-          dailyPenalty = parseFloat(penOwedVal.toFixed(2));
-          penaltyBreakdownText = `₹${penOwedVal.toFixed(2)}`;
-        }
-      }
+      const overdueDays = daysLate(inst, businessDay, dueAmount > 0.005);
+      const { daily: dailyPenalty, text: penaltyBreakdownText } = penaltyBreakdown(penaltyRates, dueAmount, overdueDays, penOwedVal);
 
       const en = inst.enrollment;
       const jointList = en && Array.isArray(en.joint_holders) ? en.joint_holders.filter(j => j.member) : [];
@@ -4837,6 +4818,16 @@ const storeOrUpdateConfigureBusinessAgentCommissionService = async (res, data = 
     const { id, ...configData } = data;
     if (companyId) configData.company_id = companyId;
 
+    // The agent, the member and the group must all be this company's own.
+    if (companyId) {
+      const people = [...new Set([configData.business_agent_id, configData.member_id].filter(Boolean).map(Number))];
+      const ownPeople = await Member.count({ where: { id: { [Op.in]: people }, company_id: companyId } });
+      if (ownPeople !== people.length) return errorResponse(res, statusCodes.NOT_FOUND, 'Agent or member not found');
+      if (configData.group_id && !(await ChitsGroup.count({ where: { id: configData.group_id, company_id: companyId } }))) {
+        return errorResponse(res, statusCodes.NOT_FOUND, 'Chit group not found');
+      }
+    }
+
     if (id) {
       const config = await ConfigureBusinessAgentCommission.findOne({
         where: {
@@ -4846,6 +4837,10 @@ const storeOrUpdateConfigureBusinessAgentCommissionService = async (res, data = 
         }
       });
       if (!config) return errorResponse(res, statusCodes.NOT_FOUND, 'Configuration not found');
+      if (configData.commission_amount !== undefined) {
+        const alreadyPaid = Number(await HistoryBusinessAgent.sum('paid_amount', { where: { configure_business_agent_id: id, is_deleted_status: 0 } })) || 0;
+        if (Number(configData.commission_amount) < alreadyPaid) return errorResponse(res, statusCodes.BAD_REQUEST, `Commission cannot be less than the ₹${alreadyPaid} already paid.`);
+      }
 
       const existing = await ConfigureBusinessAgentCommission.findOne({
         where: {
@@ -4971,6 +4966,9 @@ const deleteConfigureBusinessAgentCommissionService = async (res, id, companyId)
   try {
     const config = await ConfigureBusinessAgentCommission.findOne({ where: { id, company_id: companyId } });
     if (!config) return errorResponse(res, statusCodes.NOT_FOUND, 'Configuration not found');
+    // Deleting it would hide money already paid to the agent.
+    const payouts = await HistoryBusinessAgent.count({ where: { configure_business_agent_id: id, is_deleted_status: 0 } });
+    if (payouts) return errorResponse(res, statusCodes.BAD_REQUEST, 'Commission has already been paid on this setup. Cancel the payments first, then delete it.');
     await config.update({ is_deleted_status: 1 });
     return successResponse(res, statusCodes.OK, 'Configuration deleted successfully');
   } catch (error) {
@@ -4982,7 +4980,7 @@ const deleteConfigureBusinessAgentCommissionService = async (res, id, companyId)
 const storeOrUpdateHistoryBusinessAgentService = async (res, data = {}, companyId = null, user = null) => {
   const transaction = await sequelize.transaction();
   try {
-    const { id, account_id, payment_mode, paid_date, override_reason, ...historyData } = data;
+    const { id, account_id, payment_mode, paid_date, override_reason, cash_notes, ...historyData } = data;
     // Staff may record a payout; changing one is for the company admin (docs/MONEY_FLOW_BATCH2_3.md).
     if (id) assertAdmin(user, 'edit a commission payout');
 
@@ -5004,6 +5002,9 @@ const storeOrUpdateHistoryBusinessAgentService = async (res, data = {}, companyI
     if (!account_id) { await transaction.rollback(); return errorResponse(res, statusCodes.BAD_REQUEST, 'Paid From account is required'); }
     if (!paid_date) { await transaction.rollback(); return errorResponse(res, statusCodes.BAD_REQUEST, 'Paid Date is required'); }
     if (!payment_mode) { await transaction.rollback(); return errorResponse(res, statusCodes.BAD_REQUEST, 'Payment Mode is required'); }
+    // The system date (the date-moving test tool shifts it, L56), never earlier than the real day.
+    const systemDay = toDateStr(await SystemSettingsService.getBusinessDate());
+    if (paid_date > (systemDay > todayIST() ? systemDay : todayIST())) { await transaction.rollback(); return errorResponse(res, statusCodes.BAD_REQUEST, 'Transaction Date cannot be in the future'); }
 
     const expectedType = payment_mode === 1 ? 'CASH' : payment_mode === 2 ? 'UPI' : 'BANK';
     const totalCommission = parseFloat(config.commission_amount) || 0;
@@ -5058,7 +5059,9 @@ const storeOrUpdateHistoryBusinessAgentService = async (res, data = {}, companyI
         await acc.save({ transaction });
       }
 
+      const oldCash = { account: accountsMap[history.account_id], amount: -oldAmount };
       await history.update({ ...historyData, account_id, payment_mode, paid_date }, { transaction });
+      await syncCashNotes({ companyId: effectiveCompanyId, sourceType: 'commission_payout', sourceId: history.id, date: paid_date, old: oldCash, next: { account: targetNewAccount, amount: -newAmount, notes: cash_notes }, byName: await actorName(user), transaction });
 
       const newStatus = newTotal >= totalCommission ? 3 : (newTotal > 0 ? 2 : 1);
       await config.update({ status: newStatus }, { transaction });
@@ -5093,6 +5096,7 @@ const storeOrUpdateHistoryBusinessAgentService = async (res, data = {}, companyI
         account_id, payment_mode, paid_date,
         configure_business_agent_id: configId
       }, { transaction });
+      await syncCashNotes({ companyId: effectiveCompanyId, sourceType: 'commission_payout', sourceId: newHistory.id, date: paid_date, next: { account: targetNewAccount, amount: -newAmount, notes: cash_notes }, byName: await actorName(user), transaction });
 
       const newStatus = newTotal >= totalCommission ? 3 : (newTotal > 0 ? 2 : 1);
       await config.update({ status: newStatus }, { transaction });
@@ -5284,6 +5288,7 @@ const deleteHistoryBusinessAgentService = async (res, id, companyId, user = null
       if (account) {
         account.current_balance = Number(account.current_balance) + Number(history.paid_amount || 0);
         await account.save({ transaction });
+        await syncCashNotes({ companyId: account.company_id, sourceType: 'commission_payout', sourceId: history.id, old: { account, amount: -Number(history.paid_amount || 0) }, byName: await actorName(user), transaction });
       }
     }
 
@@ -5396,8 +5401,10 @@ const getBusinessAgentCommissionSummaryService = async (res, business_agent_id, 
 
       let latestHistoryDate = null;
       histories.forEach(h => {
-        if (h.createdAt && (!latestHistoryDate || new Date(h.createdAt) > new Date(latestHistoryDate))) {
-          latestHistoryDate = h.createdAt;
+        // The payment date the office entered; older payouts have only the entry time
+        const paidOn = h.paid_date || h.createdAt;
+        if (parseFloat(h.paid_amount) > 0 && paidOn && (!latestHistoryDate || new Date(paidOn) > new Date(latestHistoryDate))) {
+          latestHistoryDate = paidOn;
         }
       });
 
@@ -5839,7 +5846,8 @@ const getBusinessAgentChitDetailService = async (res, payload, agentId = null, c
     const transaction_history = histories.map(h => ({
       id: h.id,
       paid_amount: parseFloat(h.paid_amount) || 0,
-      payment_date: h.createdAt ? formatDateDDMMYYYY(h.createdAt) : null,
+      payment_date: (h.paid_date || h.createdAt) ? formatDateDDMMYYYY(h.paid_date || h.createdAt) : null,
+      payment_mode_label: ({ 1: 'Cash', 2: 'UPI', 3: 'Bank' })[Number(h.payment_mode)] || 'Cash', // payout codes, not those of a receipt
       created_at: h.createdAt,
       description: h.description || '',
       upload_document: h.upload_document || null,
@@ -6016,6 +6024,12 @@ const updateCollectionSubmissionStatusService = async (res, id, status, account_
       await targetAccount.update({
         current_balance: parseFloat(targetAccount.current_balance) + parseFloat(submission.received_amount)
       }, { transaction });
+      // The agent's note counts join the office cash when the office accepts the collection (sheet row 132).
+      await syncCashNotes({
+        companyId, sourceType: 'agent_collection', sourceId: id, date: localDate,
+        next: { account: targetAccount, amount: parseFloat(submission.received_amount), notes: submission.cash?.denominations },
+        byName: verified_by_name, strict: false, transaction
+      });
 
     } else if (status === 3) {
       await CustomerPayment.update({ payment_status: 2 }, {
@@ -6069,7 +6083,7 @@ const storeDirectPaymentService = async (res, user, data) => {
       received_amount, penalty_paid, payment_date,
       payment_mode, transaction_reference,
       cash_amount, cash_account_id, upi_amount, upi_account_id, bank_amount, bank_account_id,
-      cheque_number, cheque_date, narration, override_reason, payer_member_id
+      cheque_number, cheque_date, narration, override_reason, payer_member_id, cash_notes
     } = data;
     // SEC-P3: whole paise once, before any comparison or storage, so what is checked is what is stored.
     const { toPaise, checkPenaltyCap, penaltyCapMessage } = require('./receiptMoneyRules');
@@ -6278,6 +6292,10 @@ const storeDirectPaymentService = async (res, user, data) => {
     for (const { account, amount } of accountsToCredit) {
       await account.update({ current_balance: Number(account.current_balance) + amount }, { transaction });
     }
+    const cashCredit = accountsToCredit.find((c) => c.account.account_type === 'CASH');
+    if (cashCredit) {
+      await syncCashNotes({ companyId, sourceType: 'receipt', sourceId: newPayment.id, date: newPayment.payment_date, next: { ...cashCredit, notes: cash_notes }, byName: recorded_by_name, transaction });
+    }
 
     await transaction.commit();
 
@@ -6309,7 +6327,7 @@ const getCompanyByIdService = async (res, id, companyId) => {
   try {
     // E2E-050: a malformed id is "not found" (404), not a database error (500).
     if (isMalformedId(id, 'uuid')) return errorResponse(res, statusCodes.NOT_FOUND, 'Company not found');
-    const company = await Company.findByPk(id);
+    const company = await Company.findByPk(id, { attributes: { exclude: PRIVATE_FIELDS } });
     if (!company) {
       return errorResponse(res, statusCodes.NOT_FOUND, 'Company not found');
     }
@@ -7143,7 +7161,7 @@ const getGalleryByIdService = async (res, id, userOrCompanyId) => {
       companyId = userOrCompanyId;
     }
 
-    const gallery = await Gallery.findByPk(id);
+    const gallery = isMalformedId(id, 'uuid') ? null : await Gallery.findByPk(id);
     if (!gallery) return errorResponse(res, statusCodes.NOT_FOUND, 'Gallery record not found');
 
     if (companyId && gallery.company_id && gallery.company_id !== companyId) {
@@ -7166,7 +7184,7 @@ const deleteGalleryService = async (res, id, userOrCompanyId) => {
       companyId = userOrCompanyId;
     }
 
-    const gallery = await Gallery.findByPk(id);
+    const gallery = isMalformedId(id, 'uuid') ? null : await Gallery.findByPk(id);
     if (!gallery) return errorResponse(res, statusCodes.NOT_FOUND, 'Gallery record not found');
 
     if (companyId && gallery.company_id && gallery.company_id !== companyId) {
@@ -7290,6 +7308,7 @@ const verifyMemberOtpService = async (res, member_id, otp) => {
     console.log(`[MEMBER VERIFICATION OTP SUCCESS] Member ID ${member.id} successfully verified OTP.`);
     await member.update({
       is_verified: true,
+      verified_at: member.verified_at || now,
       verification_otp: null,
       verification_otp_expires_at: null,
       verification_otp_attempts: 0
@@ -7630,7 +7649,13 @@ const getDashboardSummaryService = async (res, companyId) => {
     }
 
     // 3. commission_earned & dividend_distributed & self_transfer & borrow
-    const commissionEarned = await Auction.sum('company_commission', { where: { company_id: companyId } });
+    // Same rule as the Commission Earned page behind the card.
+    const earningAuctions = await Auction.findAll({
+      where: { company_id: companyId },
+      attributes: ['company_commission', 'bid_payable', 'bidder_id', 'chit_amount', 'group_id'],
+      include: [{ model: ChitsGroup, as: 'group', attributes: ['id', 'chit_amount', 'scheme_configuration_id'] }]
+    });
+    const totalCommissionEarned = parseFloat(earningAuctions.reduce((sum, a) => sum + commissionEarned(a, a.group), 0).toFixed(2));
     const dividendDistributed = await Auction.sum('dividend_payable', { where: { company_id: companyId, ...(await openAuctionsOnly(companyId)) } });
     const selfTransferTotal = await SelfTransfer.sum('amount', { where: { company_id: companyId } }) || 0;
 
@@ -7819,7 +7844,7 @@ const getDashboardSummaryService = async (res, companyId) => {
         collection_today: collectionToday || 0,
         collection_month: collectionMonth || 0,
         outstanding_dues: outstandingDues,
-        commission_earned: commissionEarned || 0,
+        commission_earned: totalCommissionEarned,
         dividend_distributed: dividendDistributed || 0,
         self_transfer_total: selfTransferTotal || 0,
         borrow_outstanding: borrowOutstanding || 0,
@@ -8127,7 +8152,7 @@ const getCommissionEarnedDetailsService = async (res, companyId, query = {}) => 
         {
           model: ChitsGroup,
           as: 'group',
-          attributes: ['id', 'group_name', 'chit_amount', 'no_of_installments', 'company_commission'],
+          attributes: ['id', 'group_name', 'chit_amount', 'no_of_installments', 'company_commission', 'scheme_configuration_id'],
           where: groupWhere,
           required: !!search
         },
@@ -8141,12 +8166,12 @@ const getCommissionEarnedDetailsService = async (res, companyId, query = {}) => 
 
     const allMatching = await Auction.findAll({
       where: whereClause,
-      attributes: ['company_commission', 'gst_amount', 'bid_amount', 'chit_amount', 'auction_number', 'group_id'],
+      attributes: ['company_commission', 'gst_amount', 'bid_amount', 'bid_payable', 'bidder_id', 'chit_amount', 'auction_number', 'group_id'],
       include: [
         {
           model: ChitsGroup,
           as: 'group',
-          attributes: ['id'],
+          attributes: ['id', 'chit_amount', 'scheme_configuration_id'],
           where: groupWhere,
           required: !!search
         }
@@ -8159,9 +8184,9 @@ const getCommissionEarnedDetailsService = async (res, companyId, query = {}) => 
     const uniqueGroups = new Set();
 
     allMatching.forEach(a => {
-      totalCommission += (parseFloat(a.company_commission) || 0);
+      totalCommission += commissionEarned(a, a.group);
       totalGst += (parseFloat(a.gst_amount) || 0);
-      totalChitValue += (parseFloat(a.chit_amount) || 0);
+      totalChitValue += chitValueOf(a, a.group);
       if (a.group_id) uniqueGroups.add(a.group_id);
     });
 
@@ -8170,7 +8195,12 @@ const getCommissionEarnedDetailsService = async (res, companyId, query = {}) => 
 
     return successResponse(res, statusCodes.OK, 'Commission earned details retrieved successfully', {
       count: auctions.count,
-      rows: auctions.rows,
+      rows: auctions.rows.map((a) => ({
+        ...a.toJSON(),
+        commission_earned: commissionEarned(a, a.group),
+        member_payout: parseFloat(a.bid_payable) || 0,
+        is_fixed: !!(a.group && a.group.scheme_configuration_id)
+      })),
       stats: {
         total_commission: parseFloat(totalCommission.toFixed(2)),
         total_gst: parseFloat(totalGst.toFixed(2)),
@@ -9184,17 +9214,27 @@ const getStatutoryReportService = async (res, reqBody, user) => {
   }
 };
 
-const searchEnquiryService = async (res, reqBody) => {
+// One-time codes and device details never leave the server in a search or a company list.
+const PRIVATE_FIELDS = [
+  'mobile_otp', 'mobile_otp_expires_at', 'mobile_otp_attempts',
+  'verification_otp', 'verification_otp_expires_at', 'verification_otp_attempts',
+  'delete_account_otp', 'delete_account_otp_expires_at',
+  'fcm_token', 'device_id', 'device_unique_id', 'device_details', 'other_info_user_password', 'company_password'
+];
+
+const searchEnquiryService = async (res, reqBody, companyId) => {
   try {
+    if (!companyId) return errorResponse(res, statusCodes.FORBIDDEN, 'Company could not be determined for this account');
     const { query, min = 0, max = 10 } = reqBody;
     const limit = parseInt(max, 10);
     const offset = parseInt(min, 10);
 
-    let memberWhere = {};
-    let groupWhere = {};
+    let memberWhere = { company_id: companyId };
+    let groupWhere = { company_id: companyId };
 
     if (query) {
       memberWhere = {
+        company_id: companyId,
         [Op.or]: [
           { name: { [Op.like]: `%${query}%` } },
           { mobile_number: { [Op.like]: `%${query}%` } },
@@ -9202,11 +9242,12 @@ const searchEnquiryService = async (res, reqBody) => {
         ]
       };
       groupWhere = {
+        company_id: companyId,
         group_name: { [Op.like]: `%${query}%` }
       };
     }
     const [members, groups] = await Promise.all([
-      Member.findAndCountAll({ where: memberWhere, limit, offset }),
+      Member.findAndCountAll({ where: memberWhere, attributes: { exclude: PRIVATE_FIELDS }, limit, offset }),
       ChitsGroup.findAndCountAll({ where: groupWhere, limit, offset })
     ]);
 
@@ -9446,14 +9487,14 @@ const lateJoinPreviewService = async (res, payload) => {
 
     const totalDue = installmentsDue.reduce((sum, r) => sum + r.payable_amount, 0);
     // A new member hasn't won an auction, so the non-prized rate applies.
-    const suggested = installmentsDue.reduce((sum, r) => sum + r.days_overdue * dailyPenaltyFor(group, false, r.payable_amount), 0);
+    const suggested = installmentsDue.reduce((sum, r) => sum + penaltyForDays(group, false, r.payable_amount, r.days_overdue), 0);
 
     return successResponse(res, statusCodes.OK, 'Late-join preview', {
       is_late: installmentsDue.length > 0,
       installments_due: installmentsDue,
       count: installmentsDue.length,
       total_due: parseFloat(totalDue.toFixed(2)),
-      penalty_percent_per_day: penaltyPercentFor(group, false),
+      penalty_percent_per_month: penaltyPercentFor(group, false),
       suggested_penalty: Math.round(suggested),
       grace_days: await lateJoinGraceDays(group.company_id)
     });

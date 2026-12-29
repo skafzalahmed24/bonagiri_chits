@@ -1,5 +1,5 @@
 const { getHolderInstallmentDues, getEnrollmentHolders } = require('../services/userService');
-const { dailyPenaltyFor } = require('../utils/penalty');
+const { penaltyForDays } = require('../utils/penalty');
 
 console.log('=== TEST: Joint Chit Penalty Calculation & Attribution ===\n');
 
@@ -10,8 +10,8 @@ const group = {
     chit_amount: 60000,
     no_of_installments: 6,
     installment_amount: 5000,
-    penality_for_nps: 0.1, // 0.1% per day
-    penality_for_ps: 0.2
+    penality_for_nps: 3, // 3% per month
+    penality_for_ps: 6
 };
 
 const memberA = { id: 101, name: 'Alice (Main Holder)' };
@@ -73,10 +73,7 @@ console.log(`\nScenario 1:`);
 console.log(`Total Payable: ${inst1.payable_amount}, Alice Paid: 2500 on-time, Unpaid: ${unpaidAmount}`);
 console.log(`Overdue Days: ${days}`);
 
-const dailyRate = dailyPenaltyFor(group, false, unpaidAmount);
-console.log(`Daily Penalty Rate on ₹${unpaidAmount}: ₹${dailyRate}/day`);
-
-const totalPenalty = days * dailyRate;
+const totalPenalty = penaltyForDays(group, false, unpaidAmount, days);
 console.log(`Total Penalty accumulated on installment: ₹${totalPenalty}`);
 inst1.penalty_amount = totalPenalty;
 inst1.over_due_days_count = days;

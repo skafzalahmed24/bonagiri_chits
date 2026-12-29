@@ -13,6 +13,14 @@ const placeName = (label) => Joi.string().trim().max(100).required().messages({
   'string.max': `${label} can be at most 100 characters`
 });
 
+// Notes given or received with a cash entry (sheet row 132): how many of each value, plus loose coins in rupees.
+// Optional: the apps and older screens do not send it. The service checks that it adds up to the cash amount.
+const noteCount = Joi.number().integer().min(0).max(1000000);
+const cashNotes = Joi.object({
+  ...Object.fromEntries([2000, 500, 200, 100, 50, 20, 10, 5, 2, 1].map((v) => [v, noteCount])),
+  coins: Joi.number().min(0).max(1000000).precision(2)
+}).allow(null).optional();
+
 const loginAdminSchema = Joi.object({
   email: Joi.string().email({ tlds: { allow: false } }).required().messages({
     'string.email': 'Please provide a valid email',
@@ -442,7 +450,7 @@ const chitsGroupValidator = Joi.object({
     'number.min': 'Maximum ceiling % cannot be negative',
     'number.max': 'Maximum ceiling % cannot exceed 100'
   }),
-  // Penalty rates: % of the overdue instalment per day (0–100).
+  // Penalty rates: % of the unpaid instalment per month of 30 days (0–100).
   penality_for_nps: Joi.number().min(0).max(100).precision(2).allow(null).optional(),
   penality_for_ps: Joi.number().min(0).max(100).precision(2).allow(null).optional(),
   auctions_per_month: Joi.number().integer().min(0).max(31).allow(null).optional().messages({
@@ -1211,7 +1219,7 @@ module.exports = {
     group_id: Joi.string().uuid().required(),
     business_agent_id: Joi.number().integer().required(),
     member_id: Joi.number().integer().required(),
-    commission_amount: Joi.number().precision(2).required(),
+    commission_amount: Joi.number().precision(2).min(0).required(),
     status: Joi.number().integer().valid(1, 2, 3).optional()
   }),
   getAllConfigureBusinessAgentCommissionSchema: Joi.object({
@@ -1228,12 +1236,13 @@ module.exports = {
     configure_business_agent_id: Joi.string().uuid().required(),
     description: Joi.string().allow('', null).optional(),
     upload_document: Joi.string().allow('', null).optional(),
-    paid_amount: Joi.number().precision(2).required(),
+    paid_amount: Joi.number().precision(2).positive().required(),
     // The payout leaves this account: 1 Cash, 2 UPI, 3 Bank (the service checks the account's type).
     account_id: Joi.number().integer().required(),
     payment_mode: Joi.number().integer().valid(1, 2, 3).required(),
     // Kept as a 'YYYY-MM-DD' string: Joi.date() would turn it into a Date and risk an IST day shift.
     paid_date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
+    cash_notes: cashNotes,
     override_reason: Joi.string().allow('', null).optional()
   }),
   getAllHistoryBusinessAgentSchema: Joi.object({
@@ -1497,6 +1506,7 @@ module.exports = {
     transaction_reference: Joi.string().trim().max(255).allow('', null).optional(),
     cash_amount: Joi.number().min(0).optional(),
     cash_account_id: Joi.number().integer().allow(null).optional(),
+    cash_notes: cashNotes,
     override_reason: Joi.string().allow('', null).optional(),
     upi_amount: Joi.number().min(0).optional(),
     upi_account_id: Joi.number().integer().allow(null).optional(),
@@ -1725,9 +1735,16 @@ module.exports = {
   }),
   // Split bid payment (sheet row 42, 66): a cash part and a cheque part of one prize/advance, saved together.
   // Bid Payment "Adjust against dues" (sheet row 129).
+  prizeMemberDuesSchema: Joi.object({ auction_id: Joi.string().uuid().required() }),
   adjustPrizeDuesSchema: Joi.object({
     auction_id: Joi.string().uuid().required(),
-    amount: Joi.number().positive().precision(2).required(),
+    // Either one amount for the winning ticket's instalments (first release), or an amount per ticket.
+    amount: Joi.number().positive().precision(2).optional(),
+    items: Joi.array().min(1).max(200).items(Joi.object({
+      enrollment_id: Joi.number().integer().required(),
+      instalment_amount: Joi.number().min(0).max(9999999999999).precision(2).default(0),
+      penalty_amount: Joi.number().min(0).max(9999999999999).precision(2).default(0)
+    })).optional(),
     payment_date: Joi.string().pattern(/^\d{4}-\d{2}-\d{2}$/).required(),
     narration: Joi.string().max(1000).allow(null, '').optional(),
     override_reason: Joi.string().allow(null, '').optional()
@@ -1762,7 +1779,8 @@ module.exports = {
       payment_mode: Joi.number().valid(1, 2, 3, 4).optional(),
       cheque_number: Joi.string().trim().max(255).allow(null, '').optional(),
       cheque_date: Joi.string().isoDate().allow(null, '').optional(),
-      reference_no: Joi.string().trim().max(255).allow(null, '').optional()
+      reference_no: Joi.string().trim().max(255).allow(null, '').optional(),
+      cash_notes: cashNotes
     }))
   }).or('parts', 'cash'),
   storeOrUpdatePrizePaymentSchema: Joi.object({
@@ -1777,6 +1795,7 @@ module.exports = {
     cheque_number: Joi.string().allow(null, '').optional(),
     cheque_date: Joi.string().isoDate().allow(null, '').optional(),
     reference_no: Joi.string().allow(null, '').optional(),
+    cash_notes: cashNotes,
     narration: Joi.string().allow(null, '').optional(),
     override_reason: Joi.string().allow('', null).optional()
   })

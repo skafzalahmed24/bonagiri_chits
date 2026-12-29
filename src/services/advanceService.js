@@ -1,4 +1,5 @@
 const { MemberAdvance, AdvanceRefund, PaymentAccount, Member, sequelize } = require('../models');
+const { syncCashNotes } = require('./cashNotesService');
 const { generateReceiptNumber } = require('../utils/receiptGenerator');
 const { assertAdmin, assertReason, actorName, enforceLock, MoneyRuleError, todayIST } = require('../utils/moneyControls');
 
@@ -19,7 +20,7 @@ async function lockAccount(companyId, accountId, transaction) {
   return account;
 }
 
-async function takeAdvance({ companyId, member_id, amount, account_id, date, narration, override_reason, user }) {
+async function takeAdvance({ companyId, member_id, amount, account_id, date, narration, override_reason, cash_notes, user }) {
   const amt = r2(amount);
   if (!(amt > 0)) throw new Error('Advance amount must be greater than zero.');
   if (!account_id) throw new MoneyRuleError('Choose the account the advance is paid into.', 'ACCOUNT_REQUIRED');
@@ -33,16 +34,18 @@ async function takeAdvance({ companyId, member_id, amount, account_id, date, nar
     account.current_balance = r2(Number(account.current_balance) + amt);
     await account.save({ transaction });
     const receipt_number = await generateReceiptNumber(companyId, transaction);
-    return MemberAdvance.create({
+    const advance = await MemberAdvance.create({
       company_id: companyId, member_id: member.id, account_id: account.id,
       payment_type: PAYMENT_TYPE[account.account_type] || PAYMENT_TYPE.BANK,
       amount: amt, balance: amt, date: day, receipt_number, created_by_name: byName,
       narration: narration || 'Advance taken at the office',
     }, { transaction });
+    await syncCashNotes({ companyId, sourceType: 'advance', sourceId: advance.id, date: day, next: { account, amount: amt, notes: cash_notes }, byName, transaction });
+    return advance;
   });
 }
 
-async function refundAdvance({ companyId, member_advance_id, amount, account_id, date, reason, override_reason, user }) {
+async function refundAdvance({ companyId, member_advance_id, amount, account_id, date, reason, override_reason, cash_notes, user }) {
   assertAdmin(user, 'refund an advance');
   const why = assertReason(reason, 'a reason for the refund');
   if (!account_id) throw new MoneyRuleError('Choose the account the refund is paid from.', 'ACCOUNT_REQUIRED');
@@ -60,7 +63,9 @@ async function refundAdvance({ companyId, member_advance_id, amount, account_id,
     account.current_balance = r2(Number(account.current_balance) - amt);
     await account.save({ transaction });
     await adv.update({ balance: r2(balance - amt) }, { transaction });
-    return AdvanceRefund.create({ company_id: companyId, member_advance_id: adv.id, account_id: account.id, amount: amt, refund_date: day, reason: why, refunded_by_name: byName }, { transaction });
+    const refund = await AdvanceRefund.create({ company_id: companyId, member_advance_id: adv.id, account_id: account.id, amount: amt, refund_date: day, reason: why, refunded_by_name: byName }, { transaction });
+    await syncCashNotes({ companyId, sourceType: 'advance_refund', sourceId: refund.id, date: day, next: { account, amount: -amt, notes: cash_notes }, byName, transaction });
+    return refund;
   });
 }
 

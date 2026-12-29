@@ -1,4 +1,5 @@
 const reportService = require('../services/reportService');
+const { errorText } = require('../utils/errorText');
 const { staffCanView } = require('../utils/authHelpers');
 const { resolveCompanyIdForAuth } = require('../services/adminService');
 
@@ -11,7 +12,7 @@ exports.getDayReport = async (req, res) => {
     const data = await reportService.getDayReport(params);
     res.json({ status: true, message: 'Day report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -26,7 +27,7 @@ exports.getCbInflowReport = async (req, res) => {
     const data = await reportService.getCbInflowReport(params);
     res.json({ status: true, message: 'CB Inflow report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -56,7 +57,7 @@ exports.getAccountBookReport = async (req, res) => {
     const data = await reportService.getAccountBookReport(params);
     res.json({ status: true, message: 'Account Book report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -70,7 +71,7 @@ exports.getDayBookReport = async (req, res) => {
     const data = await reportService.getDayBookReport(params);
     res.json({ status: true, message: 'Day Book report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -84,7 +85,7 @@ exports.getAgentFloatReport = async (req, res) => {
     const data = await reportService.getAgentFloatReport(params);
     res.json({ status: true, message: 'Agent Float report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -112,7 +113,7 @@ exports.getOutstandingReport = async (req, res) => {
     const data = await reportService.getOutstandingReport(params);
     res.json({ status: true, message: 'Outstanding report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -127,7 +128,7 @@ exports.getStatutoryFormContext = async (req, res) => {
     const data = await reportService.getStatutoryFormContext(params);
     res.json({ status: true, message: 'Form details retrieved successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -145,7 +146,7 @@ exports.getNoticeData = async (req, res) => {
     const data = await reportService.getNoticeData(params);
     res.json({ status: true, message: 'Notice data generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -160,7 +161,7 @@ exports.getAuctionRegister = async (req, res) => {
     const data = await reportService.getAuctionRegister(params);
     res.json({ status: true, message: 'Auction register generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -176,7 +177,7 @@ exports.getCollectionRegister = async (req, res) => {
     const data = await reportService.getCollectionRegister(params);
     res.json({ status: true, message: 'Collection register generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -188,7 +189,7 @@ exports.getSubscriberRegister = async (req, res) => {
     });
     res.json({ status: true, message: 'Subscriber register generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -200,7 +201,7 @@ exports.getRepeatedPersons = async (req, res) => {
     });
     res.json({ status: true, message: 'Repeated persons found', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -214,7 +215,7 @@ exports.getMemberAccount = async (req, res) => {
     });
     res.json({ status: true, message: 'Member account generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -228,7 +229,7 @@ exports.getAccountCopy = async (req, res) => {
     });
     res.json({ status: true, message: 'Account copy generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -239,7 +240,7 @@ exports.getFdrStatement = async (req, res) => {
     });
     res.json({ status: true, message: 'FDR statement generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -252,7 +253,7 @@ exports.getAgentTargetReport = async (req, res) => {
     });
     res.json({ status: true, message: 'Agent target report generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -265,7 +266,7 @@ exports.getAdvanceRegister = async (req, res) => {
     });
     res.json({ status: true, message: 'Advance register generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -278,7 +279,7 @@ exports.getSubscriberLedger = async (req, res) => {
     });
     res.json({ status: true, message: 'Subscriber ledger generated successfully', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -287,7 +288,7 @@ exports.getGroupOptions = async (req, res) => {
     const data = await reportService.getGroupOptions({ company_id: await resolveCompanyIdForAuth(req.user) });
     res.json({ status: true, message: 'Groups retrieved', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -296,7 +297,7 @@ exports.getMemberOptions = async (req, res) => {
     const data = await reportService.getMemberOptions({ company_id: await resolveCompanyIdForAuth(req.user) });
     res.json({ status: true, message: 'Members retrieved', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -305,7 +306,7 @@ exports.getAreaOptions = async (req, res) => {
     const data = await reportService.getAreaOptions({ company_id: await resolveCompanyIdForAuth(req.user) });
     res.json({ status: true, message: 'Areas retrieved', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -314,7 +315,7 @@ exports.getRouteOptions = async (req, res) => {
     const data = await reportService.getRouteOptions({ company_id: await resolveCompanyIdForAuth(req.user) });
     res.json({ status: true, message: 'Routes retrieved', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };
 
@@ -323,6 +324,6 @@ exports.getCityOptions = async (req, res) => {
     const data = await reportService.getCityOptions({ company_id: await resolveCompanyIdForAuth(req.user) });
     res.json({ status: true, message: 'Cities retrieved', data });
   } catch (error) {
-    res.json({ status: false, message: error.message });
+    res.json({ status: false, message: errorText(error) });
   }
 };

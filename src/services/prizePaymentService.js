@@ -5,6 +5,7 @@ const db = require('../models');
 const fcmService = require('./fcmService');
 const { ticketWin, holderNamesByEnrollment, holderMembersOf } = require('../utils/jointHolders');
 const { getGroupCompanySeats } = require('../utils/schemeHelpers');
+const { syncCashNotes } = require('./cashNotesService');
 const { generateReceiptNumber } = require('../utils/receiptGenerator');
 
 function round2(num) {
@@ -34,6 +35,14 @@ async function userDisplayName(user) {
   const staffName = s ? [s.first_name, s.last_name].filter(Boolean).join(' ') : '';
   return staffName || user.name || null;
 }
+
+/** Dues paid from a prize (mode 7) or a bid advance (mode 8): the instalment part plus the penalty part (sheet row 129). */
+async function adjustedSum(where, transaction = null) {
+  const instalment = await CustomerPayment.sum('received_amount', { where, transaction });
+  const penalty = await CustomerPayment.sum('penalty_paid', { where, transaction });
+  return round2(round2(instalment) + round2(penalty));
+}
+const adjustedAmountOf = (cp) => round2(Number(cp.received_amount) + Number(cp.penalty_paid || 0));
 
 const groupStatusWhere = (group_status) => {
   if (group_status === 1) return { chits_group_status: { [Sequelize.Op.in]: [0, 1] } };
@@ -71,11 +80,7 @@ async function loadTicket({ companyId, enrollmentId, groupId, ticketNumber, tran
 }
 
 async function prizePosition(auction, enrollment, { transaction, excludePaymentId }) {
-  const adjRaw = await CustomerPayment.sum('received_amount', {
-    where: { prize_auction_id: auction.id, payment_mode: 7, payment_status: 1 },
-    transaction
-  });
-  const adjusted = round2(adjRaw);
+  const adjusted = await adjustedSum({ prize_auction_id: auction.id, payment_mode: 7, payment_status: 1 }, transaction);
 
   const excludeWhere = excludePaymentId ? {
     id: Array.isArray(excludePaymentId)
@@ -444,7 +449,7 @@ async function advancePositionEndpoint({ companyId, enrollmentId, groupId, ticke
 
 // `_tx` / `_split` are internal (used by storeSplit): with `_tx` the payment is saved inside the caller's transaction
 // and the caller commits; with `_split` it is stamped as one part of a split payment (sheet row 42).
-async function storeOrUpdate({ companyId, id, payment_type, auction_id, enrollment_id, payment_date, account_id, payment_mode, amount, cheque_number, cheque_date, reference_no, narration, user, override_reason, _tx = null, _split = null }) {
+async function storeOrUpdate({ companyId, id, payment_type, auction_id, enrollment_id, payment_date, account_id, payment_mode, amount, cheque_number, cheque_date, reference_no, narration, user, override_reason, cash_notes = null, _tx = null, _split = null }) {
   // Staff need the module for this kind of payment: Bid Payments (types 1, 3) or Bid Advance (type 2).
   if (user && user.role === 'staff') {
     const needed = payment_type === 2 ? 'T_BID_ADVANCE' : 'T_BID_PAYMENTS';
@@ -518,6 +523,11 @@ async function storeOrUpdate({ companyId, id, payment_type, auction_id, enrollme
     }
 
     let account = null;
+    // The cash entry as it was, read before the row is updated (sheet row 132).
+    let oldCash = null;
+    if (oldPayment?.account_id) {
+      oldCash = { account: await PaymentAccount.findOne({ where: { id: oldPayment.account_id }, transaction }), amount: -Number(oldPayment.amount) };
+    }
     let finalVoucher = id ? oldPayment.voucher_number : await nextVoucherNumber(companyId, payment_type, payment_date, transaction);
 
     if (payment_type === 1 || payment_type === 2) {
@@ -602,6 +612,9 @@ async function storeOrUpdate({ companyId, id, payment_type, auction_id, enrollme
         split_group_id: _split ? _split.groupId : null,
         split_part: _split ? _split.part : null
       }, { transaction });
+    }
+    if (payment_type !== 3) {
+      await syncCashNotes({ companyId, sourceType: 'prize_payment', sourceId: payment.id, date: payment_date, old: oldCash, next: { account, amount: -Number(amount), notes: cash_notes }, byName, transaction });
     }
 
     if (payment_type === 1 || payment_type === 3) {
@@ -737,6 +750,7 @@ async function storeSplit({ companyId, id, split_group_id, payment_type = 1, enr
           cheque_number: p.cheque_number || null,
           cheque_date: p.cheque_date || null,
           reference_no: p.reference_no || null,
+          cash_notes: p.cash_notes,
           _tx: transaction,
           _split: { groupId, part: i + 1 },
         });
@@ -745,6 +759,8 @@ async function storeSplit({ companyId, id, split_group_id, payment_type = 1, enr
 
       if (oldParts.length > list.length) {
         for (let i = list.length; i < oldParts.length; i += 1) {
+          const goneAccount = oldParts[i].account_id ? await PaymentAccount.findOne({ where: { id: oldParts[i].account_id }, transaction }) : null;
+          await syncCashNotes({ companyId, sourceType: 'prize_payment', sourceId: oldParts[i].id, old: { account: goneAccount, amount: -Number(oldParts[i].amount) }, byName: await userDisplayName(user), transaction });
           await oldParts[i].update({
             is_deleted: 1,
             deleted_by_name: await userDisplayName(user),
@@ -763,6 +779,7 @@ async function storeSplit({ companyId, id, split_group_id, payment_type = 1, enr
           cheque_number: p.cheque_number || null,
           cheque_date: p.cheque_date || null,
           reference_no: p.reference_no || null,
+          cash_notes: p.cash_notes,
           _tx: transaction,
           _split: { groupId, part: i + 1 },
         });
@@ -930,7 +947,7 @@ async function registerReport({ companyId, from_date, to_date, group_id, group_s
     return cps.map((c) => ({
       kind: 'Adjust', date: c.payment_date, number: c.receipt_number,
       group_name: c.installment.enrollment.group?.group_name, ticket_number: c.installment.enrollment.group_position_number,
-      member_name: names[c.installment.enrollment.id] || null, amount: Number(c.received_amount),
+      member_name: names[c.installment.enrollment.id] || null, amount: adjustedAmountOf(c),
       from: c.payment_mode === 7 ? 'Prize' : 'Bid advance'
     }));
   };
@@ -1059,6 +1076,7 @@ async function deletePayment({ companyId, id, reason, user, override_reason }) {
       const account = await PaymentAccount.findOne({ where: { id: payment.account_id }, transaction, lock: transaction.LOCK.UPDATE });
       if (account) {
         await account.update({ current_balance: Number(account.current_balance) + Number(payment.amount) }, { transaction });
+        await syncCashNotes({ companyId, sourceType: 'prize_payment', sourceId: payment.id, old: { account, amount: -Number(payment.amount) }, byName: await userDisplayName(user), transaction });
       }
     }
 
@@ -1121,10 +1139,7 @@ async function payableList({ companyId, group_id, group_status, prize_status, ag
     let status = a.prize_status;
 
     if (as_on_date) {
-      const adjRaw = await CustomerPayment.sum('received_amount', {
-        where: { prize_auction_id: a.id, payment_mode: 7, payment_status: 1, payment_date: { [Sequelize.Op.lte]: as_on_date } }
-      });
-      adjusted = round2(adjRaw);
+      adjusted = await adjustedSum({ prize_auction_id: a.id, payment_mode: 7, payment_status: 1, payment_date: { [Sequelize.Op.lte]: as_on_date } });
       
       const adv1Raw = await PrizePayment.sum('amount', {
         where: { enrollment_id: en.id, payment_type: 2, is_deleted: 0, payment_date: { [Sequelize.Op.lte]: as_on_date } }
@@ -1238,17 +1253,137 @@ async function applyToDues({ companyId, auction_id, chits_installment_id, amount
   });
 }
 
+/** Business date as 'YYYY-MM-DD': "due up to today" on every screen. */
+async function businessToday() {
+  const SystemSettingsService = require('./systemSettingsService');
+  return new Date(await SystemSettingsService.getBusinessDate()).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+}
+
+/**
+ * The tickets whose dues can be paid from a prize (sheet row 129): the winning ticket, then every other ticket the
+ * winner holds in this company. The winning ticket counts in full, as before. On another ticket held jointly only the
+ * winner's own share counts, and the receipt names the winner as the payer, so a co-holder's dues are not touched.
+ * With `lock`, the instalments are locked so a receipt saved at the same moment cannot pay the same due twice.
+ */
+async function prizeDueTickets({ companyId, auction, winning, today, transaction, lock = false, only = null }) {
+  const { ChitsInstallment, EnrollmentJointHolder, CollectionAgentAmount } = require('../models');
+  const memberId = Number(auction.bidder_id || winning.subscriber_id);
+  const joint = await EnrollmentJointHolder.findAll({ where: { member_id: memberId, removed_on: null }, attributes: ['enrollment_id'], transaction });
+  const enrollments = await Enrollment.findAll({
+    where: {
+      company_id: companyId,
+      delete_status: 0,
+      [Sequelize.Op.or]: [{ id: [winning.id, ...joint.map((j) => j.enrollment_id)] }, { subscriber_id: memberId }]
+    },
+    include: [
+      { model: ChitsGroup, as: 'group', where: { is_deleted_status: 0 }, required: true },
+      { model: EnrollmentJointHolder, as: 'joint_holders', required: false, where: { removed_on: null } }
+    ],
+    order: [['id', 'ASC']],
+    transaction
+  });
+
+  const out = [];
+  for (const en of enrollments) {
+    if (only && !only.has(Number(en.id))) continue;
+    const winningTicket = en.id === winning.id;
+    if (!winningTicket) {
+      const seats = await getGroupCompanySeats(en.group.id, en.group, transaction);
+      const seat = Number(en.group_position_number);
+      if (seats.includes(seat) || seat === Number(en.group.company_chit_number)) continue; // company chit
+    }
+    const others = en.joint_holders || [];
+    const shared = !winningTicket && others.length > 0;
+    let share = 100;
+    if (shared) {
+      const mine = others.find((j) => Number(j.member_id) === memberId);
+      const jointTotal = others.reduce((s, j) => s + (parseFloat(j.share_percent) || 0), 0);
+      share = mine ? parseFloat(mine.share_percent) || 0 : parseFloat(en.main_holder_share) || Math.max(0, 100 - jointTotal);
+    }
+
+    const installments = await ChitsInstallment.findAll({
+      where: { enrollment_id: en.id, due_date: { [Sequelize.Op.lte]: today } },
+      order: [['due_date', 'ASC'], ['installment_no', 'ASC']],
+      transaction,
+      ...(lock && { lock: transaction.LOCK.UPDATE })
+    });
+    const payments = installments.length ? await CustomerPayment.findAll({
+      where: { chits_installment_id: installments.map((i) => i.id), payment_status: 1 },
+      include: [{ model: CollectionAgentAmount, as: 'collection_submission', attributes: ['member_id'], required: false }],
+      transaction
+    }) : [];
+
+    const parts = [];
+    for (const inst of installments) {
+      const ratio = share / 100;
+      let paid = 0, penaltyPaid = 0, ticketPaid = 0, ticketPenaltyPaid = 0;
+      payments.filter((x) => x.chits_installment_id === inst.id).forEach((x) => {
+        const amt = Number(x.received_amount) || 0;
+        const pen = Number(x.penalty_paid) || 0;
+        ticketPaid += amt; ticketPenaltyPaid += pen;
+        const payer = Number(x.collection_submission?.member_id || x.payer_member_id) || null;
+        if (payer === null) { paid += amt * ratio; penaltyPaid += pen * ratio; } // no named payer: counted by share
+        else if (payer === memberId) { paid += amt; penaltyPaid += pen; }
+      });
+      const wholeDue = round2(Math.max(0, Number(inst.payable_amount) - ticketPaid));
+      const wholePenalty = round2(Math.max(0, Number(inst.penalty_amount || 0) - ticketPenaltyPaid));
+      const due = shared ? Math.min(wholeDue, round2(Math.max(0, Number(inst.payable_amount) * ratio - paid))) : wholeDue;
+      const penalty = shared ? Math.min(wholePenalty, round2(Math.max(0, Number(inst.penalty_amount || 0) * ratio - penaltyPaid))) : wholePenalty;
+      if (due > 0 || penalty > 0) parts.push({ inst, due, penalty });
+    }
+    out.push({
+      enrollment: en,
+      winning_ticket: winningTicket,
+      share_percent: share,
+      payer_member_id: shared ? memberId : null,
+      parts,
+      instalment_due: round2(parts.reduce((s, x) => s + x.due, 0)),
+      penalty_due: round2(parts.reduce((s, x) => s + x.penalty, 0)),
+      pending_instalments: parts.filter((x) => x.due > 0).length
+    });
+  }
+  return out.sort((x, y) => (y.winning_ticket - x.winning_ticket) || String(x.enrollment.group.group_name).localeCompare(String(y.enrollment.group.group_name)) || Number(x.enrollment.group_position_number) - Number(y.enrollment.group_position_number));
+}
+
+async function winningEnrollment({ companyId, auction, transaction }) {
+  const en = await Enrollment.findOne({ where: { company_id: companyId, group_id: auction.group_id, group_position_number: auction.ticket_number, delete_status: 0 }, transaction });
+  if (!en) throw new Error('Ticket not found.');
+  await loadTicket({ companyId, enrollmentId: en.id, transaction }); // refuses a company chit
+  return en;
+}
+
+/** Bid Payment, "Adjust against dues": what the winner owes on each ticket, instalment and penalty apart. */
+async function memberDues({ companyId, auction_id }) {
+  const auction = await Auction.findOne({ where: { id: auction_id, company_id: companyId } });
+  if (!auction) throw new Error('Auction not found.');
+  const winning = await winningEnrollment({ companyId, auction });
+  const tickets = await prizeDueTickets({ companyId, auction, winning, today: await businessToday() });
+  const pos = await prizePosition(auction, winning, {});
+  return {
+    net_payable: pos.net,
+    tickets: tickets.filter((t) => t.instalment_due > 0 || t.penalty_due > 0).map((t) => ({
+      enrollment_id: t.enrollment.id,
+      group_id: t.enrollment.group.id,
+      group_name: t.enrollment.group.group_name,
+      ticket_number: t.enrollment.group_position_number,
+      winning_ticket: t.winning_ticket,
+      share_percent: t.share_percent,
+      pending_instalments: t.pending_instalments,
+      instalment_due: t.instalment_due,
+      penalty_due: t.penalty_due
+    }))
+  };
+}
+
 /**
  * Bid Payment "Adjust against dues" (tester sheet row 129): the company owes the winner the prize, the winner owes
- * this ticket's instalments; the agreed amount is set off instead of being paid out. The amount is spread over the
- * ticket's instalments due up to the business date, oldest first, one B.P.Adj. receipt (mode 7) per instalment,
- * all in one transaction. Same rule as applyToDues: only the winning ticket's own dues.
+ * instalments and penalty; the agreed amounts are set off instead of being paid out. `items` names the tickets (the
+ * winning one and the winner's other tickets) with an instalment and a penalty amount each; the first release sent one
+ * `amount` for the winning ticket's instalments, which still works. Each amount goes to the oldest dues first, one
+ * B.P.Adj. receipt (mode 7) per instalment, all in one transaction.
  */
-async function adjustDues({ companyId, auction_id, amount, payment_date, narration, override_reason, user }) {
-  const wanted = round2(amount);
-  if (!(wanted > 0)) throw new Error('Enter the amount to adjust.');
-  const SystemSettingsService = require('./systemSettingsService');
-  const today = new Date(await SystemSettingsService.getBusinessDate()).toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
+async function adjustDues({ companyId, auction_id, amount, items, payment_date, narration, override_reason, user }) {
+  const today = await businessToday();
   const pDate = payment_date ? String(payment_date).slice(0, 10) : today;
   if (!/^\d{4}-\d{2}-\d{2}$/.test(pDate)) throw new Error('Choose a valid date.');
 
@@ -1257,64 +1392,62 @@ async function adjustDues({ companyId, auction_id, amount, payment_date, narrati
     if (!a) throw new Error('Auction not found.');
     if (pDate < String(a.auction_date).slice(0, 10)) throw new Error('Date cannot be before the auction date.');
     if (pDate > today) throw new Error('Date cannot be in the future.');
-    const en = await Enrollment.findOne({ where: { company_id: companyId, group_id: a.group_id, group_position_number: a.ticket_number, delete_status: 0 }, transaction });
-    if (!en) throw new Error('Ticket not found.');
-    await loadTicket({ companyId, enrollmentId: en.id, transaction }); // refuses a company chit
+    const en = await winningEnrollment({ companyId, auction: a, transaction });
     await enforceLock({ companyId, user, entity: 'receipt', action: 'create', dates: [pDate], overrideReason: override_reason, transaction });
 
+    const wanted = (Array.isArray(items) ? items : [{ enrollment_id: en.id, instalment_amount: amount }])
+      .map((i) => ({ enrollment_id: Number(i.enrollment_id), instalment: round2(i.instalment_amount), penalty: round2(i.penalty_amount) }))
+      .filter((i) => i.instalment !== 0 || i.penalty !== 0);
+    if (!wanted.length || wanted.some((i) => i.instalment < 0 || i.penalty < 0)) throw new Error('Enter the amount to adjust.');
+    if (new Set(wanted.map((i) => i.enrollment_id)).size !== wanted.length) throw new Error('Each ticket can be listed only once.');
+    const total = round2(wanted.reduce((s, i) => s + i.instalment + i.penalty, 0));
+
     const pos = await prizePosition(a, en, { transaction });
-    if (wanted > pos.net + 0.005) throw new Error(`Amount cannot be more than the net payable (₹${pos.net}).`);
+    if (total > pos.net + 0.005) throw new Error(`Amount cannot be more than the net payable (₹${pos.net}).`);
 
-    // Locked, so a receipt saved at the same moment cannot pay the same instalment twice.
-    const { ChitsInstallment } = require('../models');
-    const { getInstallmentBalance } = require('./installmentBalanceHelper');
-    const installments = await ChitsInstallment.findAll({
-      where: { enrollment_id: en.id, due_date: { [Sequelize.Op.lte]: today } },
-      order: [['due_date', 'ASC'], ['installment_no', 'ASC']],
-      transaction,
-      lock: transaction.LOCK.UPDATE
-    });
-
-    const parts = [];
-    let left = wanted;
-    let totalDue = 0;
-    for (const inst of installments) {
-      const due = round2(Number(inst.payable_amount) - (await getInstallmentBalance(inst.id, transaction)));
-      if (due <= 0) continue;
-      totalDue = round2(totalDue + due);
-      const part = round2(Math.min(due, left));
-      if (part > 0) {
-        parts.push({ inst, part });
-        left = round2(left - part);
-      }
-    }
-    if (left > 0.005) throw new Error(`Amount cannot be more than this ticket's dues up to today (₹${totalDue}).`);
-
+    const tickets = await prizeDueTickets({ companyId, auction: a, winning: en, today, transaction, lock: true, only: new Set(wanted.map((i) => i.enrollment_id)) });
     const recorded_by_name = await userDisplayName(user);
     const receipts = [];
-    for (const { inst, part } of parts) {
-      const receipt_number = await generateReceiptNumber(companyId, transaction);
-      await CustomerPayment.create({
-        chits_installment_id: inst.id,
-        received_amount: part,
-        payment_status: 1,
-        payment_mode: 7,
-        payment_date: pDate,
-        receipt_number,
-        recorded_by_id: user.id,
-        recorded_by_role: user.role,
-        recorded_by_name,
-        cash_amount: 0,
-        upi_amount: 0,
-        bank_amount: 0,
-        narration: narration || `Adjusted against prize of auction #${a.auction_number}`,
-        prize_auction_id: a.id,
-        adjust_from_enrollment_id: en.id
-      }, { transaction });
-      receipts.push({ receipt_number, installment_no: inst.installment_no, amount: part });
+    for (const item of wanted) {
+      const ticket = tickets.find((t) => Number(t.enrollment.id) === item.enrollment_id);
+      if (!ticket) throw new Error("Only the winner's own tickets can be adjusted from this prize.");
+      const name = `${ticket.enrollment.group.group_name}, ticket ${ticket.enrollment.group_position_number}`;
+      if (item.instalment > ticket.instalment_due + 0.005) throw new Error(`${name}: amount cannot be more than this ticket's dues up to today (₹${ticket.instalment_due}).`);
+      if (item.penalty > ticket.penalty_due + 0.005) throw new Error(`${name}: penalty cannot be more than the penalty owed (₹${ticket.penalty_due}).`);
+
+      let instalmentLeft = item.instalment;
+      let penaltyLeft = item.penalty;
+      for (const { inst, due, penalty } of ticket.parts) {
+        const part = round2(Math.min(due, instalmentLeft));
+        const penaltyPart = round2(Math.min(penalty, penaltyLeft));
+        if (part <= 0 && penaltyPart <= 0) continue;
+        instalmentLeft = round2(instalmentLeft - part);
+        penaltyLeft = round2(penaltyLeft - penaltyPart);
+        const receipt_number = await generateReceiptNumber(companyId, transaction);
+        await CustomerPayment.create({
+          chits_installment_id: inst.id,
+          payer_member_id: ticket.payer_member_id,
+          received_amount: part,
+          penalty_paid: penaltyPart,
+          payment_status: 1,
+          payment_mode: 7,
+          payment_date: pDate,
+          receipt_number,
+          recorded_by_id: user.id,
+          recorded_by_role: user.role,
+          recorded_by_name,
+          cash_amount: 0,
+          upi_amount: 0,
+          bank_amount: 0,
+          narration: narration || `Adjusted against prize of auction #${a.auction_number}`,
+          prize_auction_id: a.id,
+          adjust_from_enrollment_id: en.id
+        }, { transaction });
+        receipts.push({ receipt_number, enrollment_id: ticket.enrollment.id, installment_no: inst.installment_no, amount: part, penalty: penaltyPart });
+      }
     }
     await recalcPrizeTotals(a.id, transaction);
-    return { adjusted_amount: wanted, receipts };
+    return { adjusted_amount: total, receipts };
   });
 }
 
@@ -1370,7 +1503,8 @@ async function advanceToDues({ companyId, enrollment_id, chits_installment_id, a
 
 async function reverseAdjustment({ companyId, customer_payment_id, reason, user }) {
   if (user.role !== 'company') throw new Error('Only the company admin can do this.');
-  
+  if (!customer_payment_id) throw new Error('Choose the receipt to reverse.');
+
   await db.sequelize.transaction(async (transaction) => {
     const cp = await CustomerPayment.findOne({ 
       where: { id: customer_payment_id, payment_mode: { [Sequelize.Op.in]: [7, 8] }, payment_status: 1 }, 
@@ -1407,6 +1541,7 @@ async function getAuctionPayoutBreakdown({ companyId, auctionId }) {
   const modeLabel = { 1: 'Cash', 2: 'UPI', 3: 'Cheque', 4: 'Bank transfer' };
   const typeLabel = { 1: 'Bid Payment', 2: 'Bid Advance', 3: 'Opening Paid' };
 
+  if (!/^[0-9a-f-]{36}$/i.test(String(auctionId))) throw new Error('Auction not found.');
   const auction = await Auction.findOne({
     where: { id: auctionId, company_id: companyId },
     include: [
@@ -1520,7 +1655,8 @@ async function getAuctionPayoutBreakdown({ companyId, auctionId }) {
       type: cp.payment_mode === 7 ? 'Dues Adjusted from Prize' : 'Dues Adjusted from Bid Advance',
       date: cp.payment_date,
       reference: cp.receipt_number || null,
-      amount: round2(cp.received_amount)
+      penalty: round2(cp.penalty_paid),
+      amount: adjustedAmountOf(cp)
     });
   }
   for (const ap of advPayments) {
@@ -1574,6 +1710,7 @@ module.exports = {
   payableList,
   applyToDues,
   adjustDues,
+  memberDues,
   advanceToDues,
   reverseAdjustment,
   loadTicket,

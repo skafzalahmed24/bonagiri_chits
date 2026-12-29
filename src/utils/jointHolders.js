@@ -8,6 +8,7 @@
  * is any of its holders.
  */
 const { Op } = require('sequelize');
+const { daysLate } = require('./penalty');
 const { Enrollment, EnrollmentJointHolder, Auction, Member, ChitsInstallment, CustomerPayment, CollectionAgentAmount } = require('../models');
 
 /** Member ids of everyone holding the ticket, main holder first. */
@@ -179,7 +180,7 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
     const holders = [
       { member_id: Number(e.subscriber_id), name: e.subscriber && e.subscriber.name, mobile_number: e.subscriber && e.subscriber.mobile_number, share: mainShare },
       ...joint.map((j) => ({ member_id: Number(j.member.id), name: j.member.name, mobile_number: j.member && j.member.mobile_number, share: parseFloat(j.share_percent) || 0 })),
-    ].map((h) => ({ ...h, due: 0, penalty: 0, chit: 0, due_count: 0, paid_count: 0 }));
+    ].map((h) => ({ ...h, due: 0, penalty: 0, chit: 0, due_count: 0, paid_count: 0, days: 0 }));
 
     installments.filter((i) => i.enrollment_id === e.id).forEach((i) => {
       const payable = parseFloat(i.payable_amount) || 0;
@@ -199,7 +200,9 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
         const dueI = Math.max(0, payable * ratio - paid);
         h.due += dueI;
         h.chit += payable * ratio;
-        h.penalty += Math.max(0, penaltyOnInst * ratio - penaltyPaid);
+        const penaltyI = Math.max(0, penaltyOnInst * ratio - penaltyPaid);
+        h.penalty += penaltyI;
+        if (penaltyI > 0.005) h.days = Math.max(h.days, daysLate(i, asOn, dueI > 0.005));
         h.due_count += 1;
         if (dueI <= 0.005) h.paid_count += 1;
       });
@@ -208,26 +211,11 @@ const holderDuesByEnrollment = async (enrollmentIds, asOn) => {
     // penalty_amount / chit_amount / paid_amount / instalments_* are additive (sheet rows 27, 34, 37): the holder's own
     // penalty still owed, instalments due by `asOn`, what they paid, and how many of those instalments are paid or pending.
     out[e.id] = holders.map((h, i) => {
-      let hOverdueDays = 0;
-      installments.filter((inst) => inst.enrollment_id === e.id && (parseFloat(inst.penalty_amount) || 0) > 0).forEach((inst) => {
-        const instDays = inst.over_due_days_count || (new Date(inst.due_date) < new Date(asOn) ? Math.max(0, Math.floor((new Date(asOn).getTime() - new Date(inst.due_date).getTime()) / 86400000)) : 0);
-        if (instDays > hOverdueDays) hOverdueDays = instDays;
-      });
+      const hOverdueDays = h.days;
       const hPen = round2(h.penalty);
-      let hDaily = 0;
-      let hPenaltyText = null;
-      if (hPen > 0) {
-        if (hOverdueDays > 1) {
-          hDaily = round2(hPen / hOverdueDays);
-          hPenaltyText = `₹${hDaily} per day × ${hOverdueDays} days = ₹${hPen} total penalty`;
-        } else if (hOverdueDays === 1) {
-          hDaily = hPen;
-          hPenaltyText = `₹${hDaily} per day × 1 day = ₹${hPen} total penalty`;
-        } else {
-          hDaily = hPen;
-          hPenaltyText = `₹${hPen}`;
-        }
-      }
+      // The penalty of all this holder's instalments together: it has no one daily rate, so none is made up.
+      const hDaily = 0;
+      const hPenaltyText = hPen > 0 ? `₹${hPen}${hOverdueDays > 0 ? `, up to ${hOverdueDays} day${hOverdueDays === 1 ? '' : 's'} late` : ''}` : null;
       return {
         label: String.fromCharCode(65 + i), member_id: h.member_id, name: h.name, mobile_number: h.mobile_number || '', share_percent: h.share, due_amount: round2(h.due),
         penalty_amount: hPen,
