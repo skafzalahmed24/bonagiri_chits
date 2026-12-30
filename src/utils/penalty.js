@@ -34,9 +34,10 @@ const penaltyIncrement = (group, isPrized, dueAmount, daysCharged, days) => {
 };
 
 /**
- * How a penalty still owed is explained to the office. The "per day" sentence is used only when it is the sum that was
- * really charged (instalment x % / 30 a day); a late-joining charge, a part payment or a waiver has no daily rate, so
- * then only the amount and the days late are shown (role testing 29 Dec 2026).
+ * How the penalty still owed on one instalment is explained: "₹X per day × N days = ₹Y total penalty" (the client's
+ * wording, tester sheet row 132). X is the real daily rate (instalment x % / 30) when that is the sum that was charged.
+ * After a part payment, a waiver or a late-joining charge no such rate exists, so X is then the amount owed spread over
+ * the days late: the sentence always adds up.
  */
 const penaltyBreakdown = (group, dueAmount, days, owed) => {
   const amount = Math.round((Number(owed) || 0) * 100) / 100;
@@ -50,7 +51,9 @@ const penaltyBreakdown = (group, dueAmount, days, owed) => {
       return { daily: shown, text: `₹${shown} per day × ${late} day${s} = ₹${amount.toFixed(2)} total penalty` };
     }
   }
-  return { daily: 0, text: late > 0 ? `₹${amount.toFixed(2)}, ${late} day${s} late` : `₹${amount.toFixed(2)}` };
+  if (late <= 0) return { daily: 0, text: `₹${amount.toFixed(2)}` };
+  const spread = Math.round((amount / late) * 100) / 100;
+  return { daily: spread, text: `₹${spread} per day × ${late} day${s} = ₹${amount.toFixed(2)} total penalty` };
 };
 
 /** Any date value (DATEONLY string, timestamp string or Date) → 'YYYY-MM-DD'. */

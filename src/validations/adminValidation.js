@@ -1422,9 +1422,19 @@ module.exports = {
       'string.empty': 'First name cannot be empty'
     }),
     last_name: Joi.string().allow('', null).optional(),
-    mobile_number: Joi.string().allow('', null).optional(),
+    // Needed to add a user (sheet row 151); an older user saved without one can still be edited.
+    mobile_number: Joi.when('id', {
+      is: Joi.exist(),
+      then: Joi.string().allow('', null).optional(),
+      otherwise: Joi.string().trim().pattern(/^\d{10}$/).required().messages({
+        'any.required': 'Mobile number is required',
+        'string.empty': 'Mobile number is required',
+        'string.pattern.base': 'Mobile number must be 10 digits'
+      })
+    }),
     role_id: Joi.string().uuid().required().messages({
-      'any.required': 'Role is required'
+      'any.required': 'Role is required',
+      'string.base': 'Role is required'
     }),
     password: Joi.string().min(6).when('id', {
       is: Joi.exist(),
@@ -1516,7 +1526,9 @@ module.exports = {
     cheque_date: Joi.date().iso().allow('', null).optional(),
     narration: Joi.string().trim().max(1000).allow('', null).optional(),
     // Joint tickets (sheet row 27): the holder (members.id) who is paying; checked against the ticket's holders.
-    payer_member_id: Joi.number().integer().allow(null).optional()
+    payer_member_id: Joi.number().integer().allow(null).optional(),
+    // The mode picked for money into a bank account (sheet row 147): it tells a cheque, a D.D. and an RTGS/NEFT apart.
+    receipt_mode: Joi.string().valid('CHEQUE', 'DD', 'RTGS_NEFT').allow(null).optional()
   }),
   getMemberDocumentsAdminSchema: Joi.object({
     group_id: Joi.string().uuid().required(),

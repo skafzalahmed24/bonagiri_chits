@@ -32,6 +32,7 @@ const { getGroupStartDate } = require('./adminService');
 const { Op } = require('sequelize');
 const { commissionEarned, chitValueOf } = require('../utils/commissionEarned');
 const { daysLate } = require('../utils/penalty');
+const { receiptModeName } = require('../utils/receiptMode');
 const { prizedTicketIds, holderNamesByEnrollment, holderDuesByEnrollment } = require('../utils/jointHolders');
 const { lastInstalmentDate, dividendMonthOf } = require('../utils/schemeHelpers');
 
@@ -1403,7 +1404,16 @@ class ReportService {
     if (from_date && to_date) where.payment_date = { [Op.between]: [from_date, to_date] };
     else if (from_date) where.payment_date = { [Op.gte]: from_date };
     else if (to_date) where.payment_date = { [Op.lte]: to_date };
-    if (payment_mode) where.payment_mode = payment_mode;
+    if (Number(payment_mode) === 3) {
+      // Cheque enquiry: office cheque and D.D. receipts are stored with code 5, so they are found by the picked mode, or
+      // on older rows by a cheque number with only a bank amount (sheet row 147).
+      const none = { [Op.or]: [null, 0] };
+      where[Op.or] = [
+        { payment_mode: 3 },
+        { receipt_mode: { [Op.in]: ['CHEQUE', 'DD'] } },
+        { payment_mode: 5, receipt_mode: null, cheque_number: { [Op.and]: [{ [Op.ne]: null }, { [Op.ne]: '' }] }, bank_amount: { [Op.gt]: 0 }, cash_amount: none, upi_amount: none },
+      ];
+    } else if (payment_mode) where.payment_mode = payment_mode;
 
     const enrollmentWhere = { company_id };
     if (group_id) enrollmentWhere.group_id = group_id;
@@ -1468,7 +1478,7 @@ class ReportService {
         ticket_number: e.group_position_number,
         installment_no: p.installment.installment_no,
         mode,
-        mode_label: MODE[mode] || 'Other',
+        mode_label: receiptModeName(p, MODE),
         received: round2(p.received_amount),
         penalty: round2(p.penalty_paid),
         total: round2(total),
@@ -1660,7 +1670,7 @@ class ReportService {
       received: round2(p.received_amount),
       penalty: round2(p.penalty_paid),
       total: round2((parseFloat(p.received_amount) || 0) + (parseFloat(p.penalty_paid) || 0)),
-      mode: MODE[Number(p.payment_mode)] || 'Other',
+      mode: receiptModeName(p, MODE),
     }));
 
     // Debits: instalments due by the as-on date. Credits: every verified receipt.
@@ -1834,6 +1844,7 @@ class ReportService {
           attributes: [
             'id', 'chits_installment_id', 'receipt_number', 'tr_series', 'tr_number',
             'payment_date', 'payment_mode', 'received_amount', 'penalty_paid',
+            'receipt_mode', 'cash_amount', 'upi_amount', 'bank_amount',
             'charges_amount', 'cheque_number', 'narration', 'collection_agent_amount_id', 'payer_member_id', 'createdAt'
           ],
           include: [{ model: CollectionAgentAmount, as: 'collection_submission', attributes: ['member_id'], required: false }],
@@ -2025,7 +2036,7 @@ class ReportService {
           id: p.id,
           receipt_date: dateStr(p.payment_date),
           receipt_no: trNo,
-          mode: MODE[Number(p.payment_mode)] || 'Cash',
+          mode: receiptModeName(p, MODE, 'Cash'),
           cheque_no: p.cheque_number || '',
           month_year: monthStr,
           dividend: divAmt,
@@ -2179,7 +2190,7 @@ class ReportService {
         date: dateStr(p.payment_date),
         group_ticket: labelOf.get(info.enrollment_id) || '',
         installment_no: info.no ?? null,
-        mode: MODE[Number(p.payment_mode)] || 'Other',
+        mode: receiptModeName(p, MODE),
         source: p.collection_agent_amount_id ? 'Agent' : 'Office',
         paid_amount: round2(received + penaltyPaid),
       };

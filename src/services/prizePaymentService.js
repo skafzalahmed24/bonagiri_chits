@@ -3,7 +3,7 @@ const { enforceLock } = require('../utils/moneyControls');
 const { staffCanView } = require('../utils/authHelpers');
 const db = require('../models');
 const fcmService = require('./fcmService');
-const { ticketWin, holderNamesByEnrollment, holderMembersOf } = require('../utils/jointHolders');
+const { ticketWin, holderNamesByEnrollment, jointWinnerNames, holderMembersOf, holderInstalments } = require('../utils/jointHolders');
 const { getGroupCompanySeats } = require('../utils/schemeHelpers');
 const { syncCashNotes } = require('./cashNotesService');
 const { generateReceiptNumber } = require('../utils/receiptGenerator');
@@ -255,11 +255,16 @@ async function ticketSearch({ companyId, search, purpose, group_id }) {
     if (matchingEnrolls.length >= (listWholeGroup ? 200 : 20)) break;
   }
 
+  // A joint ticket's prize is paid to the holder who won (sheet row 144).
+  const winners = await jointWinnerNames(matchingEnrolls.map((m) => m.auction_id));
+  matchingEnrolls.forEach((m) => { if (winners[m.auction_id]) m.winner_name = winners[m.auction_id]; });
+
   if (listWholeGroup) matchingEnrolls.sort((a, b) => Number(a.ticket_number) - Number(b.ticket_number));
   return matchingEnrolls;
 }
 
-async function getMemberStatus(enrollmentId) {
+// `holder` (joint ticket, sheet row 144): { enrollment, memberId } of the holder who won; the figures are then that holder's share.
+async function getMemberStatus(enrollmentId, holder = null) {
   const { ChitsInstallment } = require('../models');
   // "Due up to today" is the business date, like every other screen (it equals the real date unless the system
   // test tool has moved it). The real clock made Pending Months and Current Installment stick at month 1 (sheet row 33).
@@ -273,7 +278,8 @@ async function getMemberStatus(enrollmentId) {
   
   const { getInstallmentsBalancesBatch } = require('./installmentBalanceHelper');
   const balances = await getInstallmentsBalancesBatch(installments.map(i => i.id));
-  
+  const own = holder ? await holderInstalments(holder.enrollment, installments, holder.memberId) : null;
+
   let dues = 0;
   let pendingMonths = 0;
   let paidUpTo = null;
@@ -282,8 +288,8 @@ async function getMemberStatus(enrollmentId) {
 
   for (const inst of installments) {
     currentInstallment = Math.max(currentInstallment, inst.installment_no);
-    const payable = round2(inst.payable_amount);
-    const paid = round2(balances[inst.id] || 0);
+    const payable = round2(own ? own[inst.id].payable : inst.payable_amount);
+    const paid = round2(own ? own[inst.id].paid : balances[inst.id] || 0);
     const due = round2(payable - paid);
     if (due > 0) {
       dues += due;
@@ -304,6 +310,34 @@ async function getMemberStatus(enrollmentId) {
     }
   }
   return { current_installment: currentInstallment, dues: round2(dues), pending_months: pendingMonths, paid_up_to: paidUpTo, pending_breakdown: pendingBreakdown };
+}
+
+const rupees = (n) => `₹${round2(n).toLocaleString('en-IN', { minimumFractionDigits: 0, maximumFractionDigits: 2 })}`;
+
+/**
+ * How the amount to pay was arrived at, for the narration (sheet row 127): the actual payable, what was adjusted against
+ * dues and on which chits, and what is left for the member. Empty while nothing has been taken off the prize.
+ */
+async function payoutBreakup(win, enrollment, position) {
+  if (!(position.less_adjusted > 0)) return '';
+  const { ChitsInstallment } = require('../models');
+  const rows = await CustomerPayment.findAll({
+    where: { prize_auction_id: win.id, payment_mode: 7, payment_status: 1 },
+    attributes: ['id'],
+    include: [{
+      model: ChitsInstallment, as: 'installment', attributes: ['id'], required: true,
+      include: [{ model: Enrollment, as: 'enrollment', attributes: ['id', 'group_position_number'], include: [{ model: ChitsGroup, as: 'group', attributes: ['group_name'] }] }]
+    }]
+  });
+  const chits = new Map();
+  rows.forEach((r) => { const e = r.installment.enrollment; if (e) chits.set(e.id, `${e.group?.group_name} / ${e.group_position_number}`); });
+  return [
+    `. Actual payable ${rupees(position.prize_payable)}`,
+    `${rupees(position.less_adjusted)} adjusted against outstanding dues${chits.size ? ` (${[...chits.values()].join(', ')})` : ''}`,
+    position.less_advance > 0 ? `${rupees(position.less_advance)} paid as bid advance` : null,
+    position.less_paid > 0 ? `${rupees(position.less_paid)} already paid` : null,
+    `remaining ${rupees(Math.max(position.net_payable, 0))} payable to the member`
+  ].filter(Boolean).join('; ');
 }
 
 async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymentId, enrollmentId, auction_id, group_id, ticket_number, payment_id, enrollment_id }) {
@@ -341,7 +375,10 @@ async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymen
     }
   }
 
-  const memberStatus = await getMemberStatus(enrollment.id);
+  // Joint ticket: the holder who won is the one paid, so the screen shows that member only (sheet row 144).
+  const winnerName = (await jointWinnerNames([win.id]))[win.id] || null;
+  const shown = (winnerName && await Member.findByPk(win.bidder_id)) || enrollment.subscriber;
+  const memberStatus = await getMemberStatus(enrollment.id, winnerName ? { enrollment, memberId: win.bidder_id } : null);
   const suretiesCount = await Surety.count({ where: { enrollment_id: enrollment.id, company_id: companyId, is_deleted_status: 0 } });
   
   const pos = await prizePosition(win, enrollment, { transaction: null, excludePaymentId });
@@ -377,10 +414,11 @@ async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymen
       ticket_number: enrollment.group_position_number,
       member_id: enrollment.subscriber_id,
       member_name: enrollment.subscriber?.name,
-      father_name: enrollment.subscriber?.guardian_name,
-      address: enrollment.subscriber?.address_info_address,
-      photo: enrollment.subscriber?.upload_image,
+      father_name: shown?.guardian_name,
+      address: shown?.address_info_address,
+      photo: shown?.upload_image,
       holder_names: holders[enrollment.id],
+      winner_name: winnerName, // joint ticket: the holder who won and is paid (sheet row 144); null otherwise
       joint_holders: await jointHolderList(enrollment.id)
     },
     member_status: memberStatus,
@@ -388,7 +426,7 @@ async function getPosition({ companyId, auctionId, groupId, ticketNumber, paymen
     position,
     editing_amount: editingAmount,
     next_voucher_number: nextVoucher,
-    default_narration: `Being the amount paid to ${holders[enrollment.id] || enrollment.subscriber?.name} (chit ref: ${group.group_name} / ${enrollment.group_position_number}) towards bid payment`
+    default_narration: `Being the amount paid to ${winnerName || holders[enrollment.id] || enrollment.subscriber?.name} (chit ref: ${group.group_name} / ${enrollment.group_position_number}) towards bid payment${await payoutBreakup(win, enrollment, position)}`
   };
 }
 
@@ -868,6 +906,7 @@ async function getAll({ companyId, payment_types, from_date, to_date, group_id, 
   // Holder names for every row of the page in ONE lookup (3-BE1; it was one query per row). Same
   // function, same names; this also serves the Bid Payment register, which calls getAll in-process.
   const holderNames = await holderNamesByEnrollment(rows.map((r) => r.enrollment_id));
+  const winnerNames = await jointWinnerNames(rows.map((r) => r.auction_id));
   const splitIds = [...new Set(rows.map((r) => r.split_group_id).filter(Boolean))];
   // The other parts of a split (part 2, 3, ...): the list shows the first part's row and carries all of them.
   const otherParts = splitIds.length
@@ -895,6 +934,7 @@ async function getAll({ companyId, payment_types, from_date, to_date, group_id, 
     p.ticket_number = p.enrollment?.group_position_number;
     p.member_name = p.member?.name;
     p.holder_names = holderNames[r.enrollment_id] || p.member_name;
+    p.winner_name = winnerNames[r.auction_id] || null;
     delete p.enrollment;
     delete p.member;
     return p;
@@ -919,7 +959,7 @@ async function registerReport({ companyId, from_date, to_date, group_id, group_s
     const r = await getAll({ companyId, payment_types: types, from_date, to_date, group_id, group_status, min: 0, max: 99999 });
     return r.rows.map((p) => ({
       kind: kindOf[p.payment_type], date: p.payment_date, number: p.voucher_number,
-      group_name: p.group?.group_name, ticket_number: p.ticket_number, member_name: p.holder_names,
+      group_name: p.group?.group_name, ticket_number: p.ticket_number, member_name: p.winner_name || p.holder_names,
       auction_number: p.auction?.auction_number || null, amount: Number(p.amount),
       mode: p.payment_mode ? modeLabel[p.payment_mode] : null, account_name: p.account?.name || null,
       cheque_or_ref: p.cheque_number || p.reference_no || null
@@ -1010,6 +1050,7 @@ async function getById({ companyId, id }) {
   p.member_name = p.member?.name;
   const h = await holderNamesByEnrollment([r.enrollment_id]);
   p.holder_names = h[r.enrollment_id] || p.member_name;
+  p.winner_name = (await jointWinnerNames([r.auction_id]))[r.auction_id] || null;
 
   // A split payment (sheet row 42): the voucher shows every part and their total. Additive key; absent otherwise.
   if (r.split_group_id) {
@@ -1118,6 +1159,7 @@ async function payableList({ companyId, group_id, group_status, prize_status, ag
     order: [['auction_date', 'ASC']]
   });
 
+  const winnerNames = await jointWinnerNames(auctions.map((a) => a.id));
   const rows = [];
   let totalNet = 0;
   const ageing = { '0-30': { count: 0, net_payable: 0 }, '30-60': { count: 0, net_payable: 0 }, '60-90': { count: 0, net_payable: 0 }, '90+': { count: 0, net_payable: 0 } };
@@ -1179,6 +1221,7 @@ async function payableList({ companyId, group_id, group_status, prize_status, ag
       enrollment_id: en.id,
       member_name: a.bidder?.name,
       holder_names: holderNames,
+      winner_name: winnerNames[a.id] || null,
       auction_date: a.auction_date,
       prize_payable: payable,
       adjusted,
@@ -1261,8 +1304,8 @@ async function businessToday() {
 
 /**
  * The tickets whose dues can be paid from a prize (sheet row 129): the winning ticket, then every other ticket the
- * winner holds in this company. The winning ticket counts in full, as before. On another ticket held jointly only the
- * winner's own share counts, and the receipt names the winner as the payer, so a co-holder's dues are not touched.
+ * winner holds in this company. On a ticket held jointly, the winning one too (sheet row 136), only the winner's own
+ * share counts, and the receipt names the winner as the payer, so a co-holder's dues are not touched.
  * With `lock`, the instalments are locked so a receipt saved at the same moment cannot pay the same due twice.
  */
 async function prizeDueTickets({ companyId, auction, winning, today, transaction, lock = false, only = null }) {
@@ -1293,7 +1336,8 @@ async function prizeDueTickets({ companyId, auction, winning, today, transaction
       if (seats.includes(seat) || seat === Number(en.group.company_chit_number)) continue; // company chit
     }
     const others = en.joint_holders || [];
-    const shared = !winningTicket && others.length > 0;
+    const holds = Number(en.subscriber_id) === memberId || others.some((j) => Number(j.member_id) === memberId);
+    const shared = others.length > 0 && holds;
     let share = 100;
     if (shared) {
       const mine = others.find((j) => Number(j.member_id) === memberId);
@@ -1575,7 +1619,7 @@ async function getAuctionPayoutBreakdown({ companyId, auctionId }) {
   }
 
   const hNames = enrollment ? await holderNamesByEnrollment([enrollment.id]) : {};
-  const recipient = (enrollment && hNames[enrollment.id]) || enrollment?.subscriber?.name || auction.bidder?.name || '—';
+  const recipient = (await jointWinnerNames([auction.id]))[auction.id] || (enrollment && hNames[enrollment.id]) || enrollment?.subscriber?.name || auction.bidder?.name || '—';
 
   const paymentRows = await PrizePayment.findAll({
     where: {
@@ -1685,6 +1729,7 @@ async function getAuctionPayoutBreakdown({ companyId, auctionId }) {
     group_name: auction.group?.group_name || '—',
     ticket_number: auction.ticket_number ?? enrollment?.group_position_number ?? null,
     recipient,
+    holder_names: (enrollment && hNames[enrollment.id]) || enrollment?.subscriber?.name || auction.bidder?.name || '—',
     prize_status: auction.prize_status ?? 0,
     payment_date: lastPayDate,
     gross_bid_payable: grossBidPayable,

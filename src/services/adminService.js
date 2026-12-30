@@ -2003,6 +2003,15 @@ const storeOrUpdateEnrollmentService = async (res, data = {}) => {
   }
 };
 
+// Tickets enrolled in a period, by enrollment date or by the day they were entered. The New Enrollments card on the
+// dashboard and the page behind it both use this, so their counts always agree (sheet row 149).
+const newEnrollmentsBetween = (range) => ({
+  [Op.or]: [
+    { enrollment_date: { [Op.between]: [range.fromStr, range.toStr] } },
+    { createdAt: { [Op.between]: [range.startDate, range.endDate] } }
+  ]
+});
+
 const getAllEnrollmentDetailsService = async (res, company_id, min, max, search, from_date, to_date, month, year, group_id, business_agent_id, collection_agent_id, from_range, to_range) => {
   try {
     const limit = parseInt(max, 10) || 10;
@@ -2028,10 +2037,7 @@ const getAllEnrollmentDetailsService = async (res, company_id, min, max, search,
     // Date / month filtering
     const dateRange = safeDateRange(from_date, to_date);
     if (dateRange) {
-      whereClause[Op.or] = [
-        { enrollment_date: { [Op.between]: [dateRange.fromStr, dateRange.toStr] } },
-        { createdAt: { [Op.between]: [dateRange.startDate, dateRange.endDate] } }
-      ];
+      Object.assign(whereClause, newEnrollmentsBetween(dateRange));
     } else if (month) {
       const currentYear = year ? parseInt(year, 10) : new Date().getFullYear();
       const monthNum = parseInt(month, 10);
@@ -2328,7 +2334,7 @@ const getGroupMembersService = async (res, company_id, group_id, min, max, filte
         {
           model: Member,
           as: 'subscriber',
-          attributes: ['id', 'name']
+          attributes: ['id', 'name', 'address_info_address']
         }
       ],
       limit,
@@ -2348,6 +2354,12 @@ const getGroupMembersService = async (res, company_id, group_id, min, max, filte
     const bd = await SystemSettingsService.getBusinessDate();
     const todayStr = `${bd.getFullYear()}-${String(bd.getMonth() + 1).padStart(2, '0')}-${String(bd.getDate()).padStart(2, '0')}`;
     const holdersByEnrollment = await holderDuesByEnrollment(enrollments.map(e => e.id), todayStr);
+    // Each holder's address, so Auction Entry can show the chosen winner's details (sheet row 145). Additive.
+    const holderIds = [...new Set(Object.values(holdersByEnrollment).flat().map(h => h.member_id))];
+    if (holderIds.length) {
+      const addresses = Object.fromEntries((await Member.findAll({ where: { id: holderIds }, attributes: ['id', 'address_info_address'], raw: true })).map(m => [m.id, m.address_info_address]));
+      Object.values(holdersByEnrollment).flat().forEach(h => { h.address = addresses[h.member_id] || null; });
+    }
 
     let members = enrollments.map(e => {
       const memberId = e.subscriber ? e.subscriber.id : null;
@@ -2360,6 +2372,7 @@ const getGroupMembersService = async (res, company_id, group_id, min, max, filte
         id: memberId,
         enrollment_id: e.id,
         name: e.subscriber ? e.subscriber.name : null,
+        address: e.subscriber ? e.subscriber.address_info_address : null, // additive (sheet row 145)
         position: e.group_position_number,
         has_won: !!winData,
         won_month: winData ? parseInt(winData.auction_number, 10) : null,
@@ -2496,13 +2509,15 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
         jointHoldersOut = rawHolders.map(h => {
           const ratio = h.share_percent / 100;
           let hPaid = 0;
+          let hPenaltyPaid = 0;
           (inst.payments || []).forEach(p => {
             const amt = parseFloat(p.received_amount || 0);
+            const pen = parseFloat(p.penalty_paid || 0);
             const payer = p.collection_submission
               ? Number(p.collection_submission.member_id)
               : (p.payer_member_id ? Number(p.payer_member_id) : null);
-            if (payer == null) hPaid += amt * ratio;
-            else if (payer === h.member_id) hPaid += amt;
+            if (payer == null) { hPaid += amt * ratio; hPenaltyPaid += pen * ratio; }
+            else if (payer === h.member_id) { hPaid += amt; hPenaltyPaid += pen; }
           });
           const hPayable = Math.round(payableNum * ratio * 100) / 100;
           const hPaidRound = Math.round(hPaid * 100) / 100;
@@ -2513,7 +2528,9 @@ const getInstallmentsByGroupService = async (res, group_id, enrollment_id, membe
             share_percent: h.share_percent,
             payable_amount: hPayable,
             paid_amount: hPaidRound,
-            due_amount: hDue
+            due_amount: hDue,
+            // Additive (sheet rows 136, 145, 146): the penalty this holder still owes on the instalment, by their share.
+            penalty_owed: Math.round(Math.min(penOwedVal, Math.max(0, (parseFloat(inst.penalty_amount) || 0) * ratio - hPenaltyPaid)) * 100) / 100
           };
         });
       }
@@ -2664,8 +2681,11 @@ const auctionUniqueConflictMessage = (error) => {
 };
 
 const storeOrUpdateAuctionService = async (res, data = {}, userToken) => {
-  if (!userToken || userToken.role !== 'company') {
-    return errorResponse(res, statusCodes.FORBIDDEN, 'Only company admin accounts can store or update auctions');
+  // Staff with the Auctions permission (checked on the route) may record a new auction; changing a saved one stays with
+  // the company admin (tester sheet row 152).
+  const staffAdds = userToken?.role === 'staff' && !data.id;
+  if (!userToken || (userToken.role !== 'company' && !staffAdds)) {
+    return errorResponse(res, statusCodes.FORBIDDEN, 'Only the company admin can change a saved auction');
   }
   // The company always comes from the token, never from the body; fail closed without it (L13).
   const safeCompanyId = await resolveCompanyIdForAuth(userToken);
@@ -6083,7 +6103,8 @@ const storeDirectPaymentService = async (res, user, data) => {
       received_amount, penalty_paid, payment_date,
       payment_mode, transaction_reference,
       cash_amount, cash_account_id, upi_amount, upi_account_id, bank_amount, bank_account_id,
-      cheque_number, cheque_date, narration, override_reason, payer_member_id, cash_notes
+      cheque_number, cheque_date, narration, override_reason, payer_member_id, cash_notes,
+      receipt_mode
     } = data;
     // SEC-P3: whole paise once, before any comparison or storage, so what is checked is what is stored.
     const { toPaise, checkPenaltyCap, penaltyCapMessage } = require('./receiptMoneyRules');
@@ -6260,6 +6281,14 @@ const storeDirectPaymentService = async (res, user, data) => {
         return errorResponse(res, statusCodes.BAD_REQUEST, 'The paying holder is not a holder of this ticket');
       }
       payerHolderId = Number(payer_member_id);
+      // Each holder pays only their own share of the penalty; the other holder's stays due (client's answer, sheet row 136).
+      if (penaltyPaidFloat > 0) {
+        const own = await require('../utils/jointHolders').holderPenaltyOwed(installmentInfo.enrollment, installmentInfo, payerHolderId, { transaction });
+        if (own !== null && penaltyPaidFloat > own + 0.02) {
+          await transaction.rollback();
+          return errorResponse(res, statusCodes.BAD_REQUEST, `This holder owes a penalty of ₹${own.toFixed(2)} on this instalment. The rest is the other holder's and is paid on their own receipt.`);
+        }
+      }
     }
 
     const newPayment = await CustomerPayment.create({
@@ -6270,6 +6299,7 @@ const storeDirectPaymentService = async (res, user, data) => {
       payment_status: 1, // Auto-verified for admin direct payments
       payment_date: payment_date || new Date().toISOString().split('T')[0],
       payment_mode: final_payment_mode,
+      receipt_mode: receipt_mode || null,
       transaction_reference: transaction_reference || null,
       receipt_number: newReceiptNumber,
       recorded_by_id: user.role === 'company' ? user.id : String(user.id),
@@ -6605,7 +6635,7 @@ const getAuctionByIdService = async (res, id, companyId) => {
       const breakdown = await getAuctionPayoutBreakdown({ companyId, auctionId: data.id }).catch(() => null);
       if (breakdown) {
         data.payout_breakdown = breakdown;
-        data.holder_names = breakdown.recipient;
+        data.holder_names = breakdown.holder_names;
       }
     }
     
@@ -7543,6 +7573,7 @@ const getDashboardSummaryService = async (res, companyId) => {
     // 1. collection_today & collection_month (matching DailyCollectionDetailsView / getAllReceiptsService: includes received + penalty)
     const todayStr = new Date().toLocaleDateString('en-CA', { timeZone: 'Asia/Kolkata' });
     const firstDayOfMonthStr = todayStr.slice(0, 7) + '-01';
+    const lastDayOfMonthStr = new Date(Date.UTC(Number(todayStr.slice(0, 4)), Number(todayStr.slice(5, 7)), 0)).toISOString().slice(0, 10);
 
     const todaySummary = await CustomerPayment.findAll({
       where: {
@@ -7667,7 +7698,7 @@ const getDashboardSummaryService = async (res, companyId) => {
     const activeMembersCount = await Member.count({ where: { company_id: companyId, is_deleted_status: 0 } });
     const activeGroupsCount = await ChitsGroup.count({ where: { company_id: companyId, chits_group_status: 1, is_deleted_status: 0 } });
     const newEnrollmentsCount = await Enrollment.count({
-      where: { company_id: companyId, delete_status: 0, createdAt: { [Op.gte]: firstDayOfMonth } }
+      where: { company_id: companyId, delete_status: 0, ...newEnrollmentsBetween(safeDateRange(firstDayOfMonthStr, lastDayOfMonthStr)) }
     });
 
     // 5. Alerts
@@ -8285,7 +8316,7 @@ const getDividendDistributedDetailsService = async (res, companyId, query = {}) 
         {
           model: ChitsGroup,
           as: 'group',
-          attributes: ['id', 'no_of_installments'],
+          attributes: ['id', 'no_of_installments', 'chit_amount'],
           where: groupWhere,
           required: !!search
         }
@@ -8301,7 +8332,7 @@ const getDividendDistributedDetailsService = async (res, companyId, query = {}) 
     allMatching.forEach(a => {
       totalDividendDistributed += (parseFloat(a.dividend_payable) || 0);
       totalBidDiscount += (parseFloat(a.bid_amount) || 0);
-      totalChitValue += (parseFloat(a.chit_amount) || 0);
+      totalChitValue += (parseFloat(a.group?.chit_amount) || 0); // the group's own amount: open auctions do not store one (L74)
       totalDividendPerSubSum += (parseFloat(a.dividend) || 0);
       if (a.group_id) uniqueGroups.add(a.group_id);
     });
@@ -8711,6 +8742,7 @@ const getAllReceiptsService = async (res, companyId, filters = {}) => {
         receipt_number: p.receipt_number,
         payment_date: p.payment_date,
         payment_mode: p.payment_mode,
+        receipt_mode: p.receipt_mode || null, // additive: Cheque, D.D. or RTGS/NEFT (sheet row 147)
         cash_amount: p.cash_amount || 0,
         cash_account: p.cash_account?.name || null,
         payment_status: p.payment_status,
